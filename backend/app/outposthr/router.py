@@ -1,0 +1,63 @@
+from __future__ import annotations
+
+import httpx
+from fastapi import APIRouter, Depends, HTTPException, status
+
+from ..config import Settings, get_settings
+from .schemas import DraftWritebackRequest
+from .service import candidates_for_job, draft_writeback, get_job, score_job_for_settings, workspace
+
+
+router = APIRouter(prefix="/outposthr", tags=["outposthr"])
+
+
+@router.get("/workspace")
+async def get_workspace(settings: Settings = Depends(get_settings)):
+    try:
+        return {"data": await workspace(settings)}
+    except RuntimeError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except httpx.HTTPStatusError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"BambooHR returned HTTP {exc.response.status_code}. Check credentials, company domain, and ATS permissions.",
+        ) from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="OutpostHR could not reach BambooHR. Check network access and company domain.",
+        ) from exc
+
+
+@router.get("/jobs/{job_id}/candidates")
+async def get_candidates(job_id: str):
+    try:
+        job = get_job(job_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found") from exc
+    return {"data": {"job": job, "candidates": candidates_for_job(job_id)}}
+
+
+@router.post("/jobs/{job_id}/score")
+async def score_candidates(job_id: str, settings: Settings = Depends(get_settings)):
+    try:
+        return {"data": await score_job_for_settings(job_id, settings)}
+    except KeyError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found") from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except httpx.HTTPStatusError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"BambooHR returned HTTP {exc.response.status_code}. Check credentials, company domain, and ATS permissions.",
+        ) from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="OutpostHR could not reach BambooHR. Check network access and company domain.",
+        ) from exc
+
+
+@router.post("/writebacks/drafts", status_code=status.HTTP_201_CREATED)
+async def create_draft_writeback(request: DraftWritebackRequest):
+    return {"data": draft_writeback(request)}

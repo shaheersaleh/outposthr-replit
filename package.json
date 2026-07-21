@@ -1,0 +1,17 @@
+{
+  "name": "outpost-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "dev:frontend": "npm --prefix frontend run dev",
+    "dev:backend": "node scripts/dev-backend.mjs",
+    "build": "npm --prefix frontend run build && npm run check:python",
+    "check": "npm --prefix frontend run check && npm run check:python",
+    "check:python": "python3 -m compileall -q backend/app db/outpost_db",
+    "db:migrate": "cd db && ../backend/.venv/bin/python -m outpost_db.migrate",
+    "db:status": "cd db && ../backend/.venv/bin/python -m outpost_db.status"
+  }
+}

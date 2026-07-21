@@ -1,0 +1,33 @@
+# Dependencies
+node_modules/
+.pnp
+.pnp.*
+
+# Next.js output
+.next/
+out/
+build/
+dist/
+coverage/
+
+# Legacy hosting caches
+.vinext/
+.wrangler/
+
+# Local environment variables
+.env
+.env.*
+!.env.example
+
+# Logs and editor files
+*.log
+npm-debug.log*
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Deployment tooling
+.vercel/
+
+package-lock.json

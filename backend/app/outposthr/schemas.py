@@ -1,0 +1,123 @@
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Literal
+
+from pydantic import Field
+
+from ..models import ApiModel
+
+
+ScoreBand = Literal["strong", "qualified", "review", "low"]
+DraftWritebackType = Literal["comment", "status"]
+
+
+class BambooHREndpoint(ApiModel):
+    purpose: str = Field(min_length=1, max_length=200)
+    method: Literal["GET", "POST"]
+    path: str = Field(min_length=1, max_length=200)
+    scope: str = Field(min_length=1, max_length=80)
+
+
+class JobRequirement(ApiModel):
+    label: str = Field(min_length=1, max_length=160)
+    importance: Literal["required", "preferred"] = "required"
+    keywords: list[str] = Field(default_factory=list, max_length=20)
+
+
+class BambooHRJob(ApiModel):
+    id: str
+    bamboo_job_id: int
+    title: str
+    department: str
+    location: str
+    status: str
+    hiring_lead: str
+    posted_at: datetime
+    candidate_count: int = Field(ge=0)
+    new_candidate_count: int = Field(ge=0)
+    description: str
+    requirements: list[JobRequirement] = Field(default_factory=list, max_length=40)
+
+
+class CandidateSignal(ApiModel):
+    source: Literal["resume", "assessment", "interview", "rating", "comment", "status"]
+    label: str
+    value: str
+    sentiment: Literal["positive", "neutral", "concern"] = "neutral"
+
+
+class DimensionScore(ApiModel):
+    name: str
+    score: int = Field(ge=0, le=100)
+    rationale: str
+
+
+class CandidateAnalysis(ApiModel):
+    overall_score: int = Field(ge=0, le=100)
+    band: ScoreBand
+    dimension_scores: list[DimensionScore]
+    matched_resume_evidence: list[str]
+    missing_job_requirements: list[str]
+    risks_or_concerns: list[str]
+    signal_summary: str
+    suggested_next_action: str
+    interview_questions: list[str]
+
+
+class CandidateApplication(ApiModel):
+    id: str
+    bamboo_application_id: int
+    bamboo_candidate_id: int
+    job_id: str
+    candidate_name: str
+    email: str
+    source: str
+    status: str
+    rating: int | None = Field(default=None, ge=1, le=5)
+    applied_at: datetime
+    resume_text: str
+    signals: list[CandidateSignal]
+    analysis: CandidateAnalysis | None = None
+
+
+class ScoreRun(ApiModel):
+    id: str
+    job_id: str
+    status: Literal["completed"] = "completed"
+    scored_candidate_count: int = Field(ge=0)
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    model: str = "deterministic-mvp"
+
+
+class ScoreCandidatesResponse(ApiModel):
+    score_run: ScoreRun
+    job: BambooHRJob
+    candidates: list[CandidateApplication]
+
+
+class DraftWritebackRequest(ApiModel):
+    application_id: str
+    writeback_type: DraftWritebackType
+    body: str = Field(min_length=1, max_length=2_000)
+    bamboo_status_id: int | None = None
+
+
+class DraftWritebackRecord(ApiModel):
+    id: str
+    application_id: str
+    writeback_type: DraftWritebackType
+    body: str
+    bamboo_status_id: int | None = None
+    status: Literal["drafted", "confirmed", "canceled"] = "drafted"
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    confirmation_required: bool = True
+
+
+class OutpostHRWorkspace(ApiModel):
+    integration_mode: Literal["demo", "bamboohr"] = "demo"
+    design_principle: str
+    bamboohr_endpoints: list[BambooHREndpoint]
+    jobs: list[BambooHRJob]
+    candidates: list[CandidateApplication]
+    writebacks: list[DraftWritebackRecord] = Field(default_factory=list)
