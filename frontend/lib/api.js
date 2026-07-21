@@ -62,6 +62,7 @@ function body(value) {
 
 export const outpostHrApi = {
   workspace: () => request("/api/v1/outposthr/workspace"),
+  jobs: () => request("/api/v1/outposthr/jobs"),
   candidates: (jobId) => request(`/api/v1/outposthr/jobs/${encodeURIComponent(jobId)}/candidates`),
   scoreJob: (jobId) =>
     request(`/api/v1/outposthr/jobs/${encodeURIComponent(jobId)}/score`, {

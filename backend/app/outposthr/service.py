@@ -1,12 +1,18 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime, timezone
+from io import BytesIO
+import re
 from typing import Any
 from uuid import uuid4
+import zipfile
+from xml.etree import ElementTree
 
 import httpx
 
 from ..config import Settings
+from ..onboarding.parser import extract_pdf_text_result
 from .schemas import (
     BambooHREndpoint,
     BambooHRJob,
@@ -20,6 +26,14 @@ from .schemas import (
     OutpostHRWorkspace,
     ScoreRun,
 )
+
+
+@dataclass(frozen=True)
+class CandidateComparisonText:
+    text: str
+    source: str
+    status: str
+    note: str
 
 
 BAMBOOHR_ATS_ENDPOINTS = [
@@ -116,6 +130,9 @@ DEMO_CANDIDATES = [
             "BambooHR administration, onboarding automation, manager coaching, "
             "people analytics dashboards, and compliance policy rollout experience."
         ),
+        resume_text_source="demo_resume",
+        resume_parse_status="parsed",
+        resume_parse_note="Demo candidate includes seeded resume text.",
         signals=[
             {"source": "assessment", "label": "Case exercise", "value": "91/100, strong process design", "sentiment": "positive"},
             {"source": "interview", "label": "Recruiter screen", "value": "Clear examples of manager coaching", "sentiment": "positive"},
@@ -137,6 +154,9 @@ DEMO_CANDIDATES = [
             "coordination, employee support, and HRIS data cleanup. Built monthly "
             "reports for leadership."
         ),
+        resume_text_source="demo_resume",
+        resume_parse_status="parsed",
+        resume_parse_note="Demo candidate includes seeded resume text.",
         signals=[
             {"source": "comment", "label": "Hiring lead note", "value": "Good operator, may be light on senior ER depth", "sentiment": "concern"},
         ],
@@ -157,6 +177,9 @@ DEMO_CANDIDATES = [
             "engagement surveys, and compliance dashboards. Partnered with HRBPs "
             "on workforce planning but limited direct employee relations ownership."
         ),
+        resume_text_source="demo_resume",
+        resume_parse_status="parsed",
+        resume_parse_note="Demo candidate includes seeded resume text.",
         signals=[
             {"source": "assessment", "label": "Analytics task", "value": "Excellent reporting judgment", "sentiment": "positive"},
         ],
@@ -177,6 +200,9 @@ DEMO_CANDIDATES = [
             "structured scorecards, sourcing campaigns, ATS hygiene, and weekly "
             "pipeline reporting for hiring managers."
         ),
+        resume_text_source="demo_resume",
+        resume_parse_status="parsed",
+        resume_parse_note="Demo candidate includes seeded resume text.",
         signals=[
             {"source": "interview", "label": "Recruiter screen", "value": "Strong calibration language", "sentiment": "positive"},
         ],
@@ -206,45 +232,31 @@ def demo_workspace() -> OutpostHRWorkspace:
 
 
 async def bamboohr_workspace(settings: Settings) -> OutpostHRWorkspace:
-    client = BambooHRClient(settings)
-    jobs_payload = await client.get(
-        "/api/v1/applicant_tracking/jobs",
-        params={"statusGroups": "DRAFT_AND_OPEN"},
-    )
-    jobs = [_job_from_bamboohr(item) for item in _ensure_list(jobs_payload)]
-    applications: list[CandidateApplication] = []
-
-    for job in jobs:
-        apps_payload = await client.get(
-            "/api/v1/applicant_tracking/applications",
-            params={"jobId": job.bamboo_job_id, "applicationStatus": "ALL"},
-        )
-        summaries = apps_payload.get("applications", []) if isinstance(apps_payload, dict) else []
-        for summary in summaries:
-            if not isinstance(summary, dict) or not summary.get("id"):
-                continue
-            detail = await client.get(f"/api/v1/applicant_tracking/applications/{summary['id']}")
-            applications.append(score_candidate(_candidate_from_bamboohr(summary, detail, job), job))
+    jobs = await bamboohr_jobs(settings)
 
     return OutpostHRWorkspace(
         integration_mode="bamboohr",
         design_principle="Enhance BambooHR Hiring in place; do not ask HR to manage a separate daily dashboard.",
         bamboohr_endpoints=BAMBOOHR_ATS_ENDPOINTS,
-        jobs=[
-            job.model_copy(
-                update={
-                    "candidate_count": sum(1 for candidate in applications if candidate.job_id == job.id),
-                    "new_candidate_count": sum(
-                        1 for candidate in applications
-                        if candidate.job_id == job.id and candidate.status.casefold() == "new"
-                    ),
-                }
-            )
-            for job in jobs
-        ],
-        candidates=applications,
+        jobs=jobs,
+        candidates=[],
         writebacks=WRITEBACKS,
     )
+
+
+async def jobs_for_settings(settings: Settings | None = None) -> list[BambooHRJob]:
+    if settings and settings.outposthr_integration_mode == "bamboohr":
+        return await bamboohr_jobs(settings)
+    return DEMO_JOBS
+
+
+async def bamboohr_jobs(settings: Settings) -> list[BambooHRJob]:
+    client = BambooHRClient(settings)
+    jobs_payload = await client.get(
+        "/api/v1/applicant_tracking/jobs",
+        params={"statusGroups": "DRAFT_AND_OPEN"},
+    )
+    return [_job_from_bamboohr(item) for item in _ensure_list(jobs_payload)]
 
 
 def job_for_candidate(candidate: CandidateApplication) -> BambooHRJob:
@@ -253,7 +265,63 @@ def job_for_candidate(candidate: CandidateApplication) -> BambooHRJob:
 
 def candidates_for_job(job_id: str) -> list[CandidateApplication]:
     job = get_job(job_id)
-    return [score_candidate(candidate, job) for candidate in DEMO_CANDIDATES if candidate.job_id == job_id]
+    candidates = [
+        score_candidate(candidate, job)
+        for candidate in DEMO_CANDIDATES
+        if candidate.job_id == job_id
+    ]
+    return _rank_candidates(candidates)
+
+
+async def candidates_for_job_for_settings(
+    job_id: str, settings: Settings | None = None
+) -> tuple[BambooHRJob, list[CandidateApplication]]:
+    if settings and settings.outposthr_integration_mode == "bamboohr":
+        jobs = await bamboohr_jobs(settings)
+        job = next((item for item in jobs if item.id == job_id), None)
+        if not job:
+            raise KeyError(job_id)
+        return job, await bamboohr_candidates_for_job(settings, job)
+
+    job = get_job(job_id)
+    return job, candidates_for_job(job_id)
+
+
+async def bamboohr_candidates_for_job(
+    settings: Settings, job: BambooHRJob
+) -> list[CandidateApplication]:
+    client = BambooHRClient(settings)
+    apps_payload = await client.get(
+        "/api/v1/applicant_tracking/applications",
+        params={"jobId": job.bamboo_job_id, "applicationStatus": "ALL"},
+    )
+    applications: list[CandidateApplication] = []
+    for summary in _ensure_list(apps_payload):
+        if not summary.get("id"):
+            continue
+        detail = await client.get(f"/api/v1/applicant_tracking/applications/{summary['id']}")
+        applicant = _applicant_from_bamboohr(summary, detail)
+        comparison_text = _candidate_comparison_text(detail, applicant)
+        if comparison_text.status != "parsed":
+            downloaded_text = await client.resume_text_from_application(detail, applicant)
+            if downloaded_text.status == "parsed" or (
+                comparison_text.status == "missing"
+                and downloaded_text.status == "failed"
+            ):
+                comparison_text = downloaded_text
+        applications.append(
+            score_candidate(
+                _candidate_from_bamboohr(
+                    summary,
+                    detail,
+                    job,
+                    applicant=applicant,
+                    comparison_text=comparison_text,
+                ),
+                job,
+            )
+        )
+    return _rank_candidates(applications)
 
 
 def get_job(job_id: str) -> BambooHRJob:
@@ -279,11 +347,7 @@ def score_job(job_id: str):
 
 async def score_job_for_settings(job_id: str, settings: Settings | None = None):
     if settings and settings.outposthr_integration_mode == "bamboohr":
-        state = await bamboohr_workspace(settings)
-        job = next((item for item in state.jobs if item.id == job_id), None)
-        if not job:
-            raise KeyError(job_id)
-        candidates = [candidate for candidate in state.candidates if candidate.job_id == job_id]
+        job, candidates = await candidates_for_job_for_settings(job_id, settings)
         return {
             "scoreRun": ScoreRun(
                 id=f"run-{uuid4().hex[:12]}",
@@ -300,34 +364,55 @@ async def score_job_for_settings(job_id: str, settings: Settings | None = None):
 def score_candidate(candidate: CandidateApplication, job: BambooHRJob) -> CandidateApplication:
     resume = candidate.resume_text.casefold()
     matched = []
+    matched_requirements: list[tuple[JobRequirement, str]] = []
     missing = []
     required_hits = 0
     preferred_hits = 0
+    evidence_label = _comparison_evidence_label(candidate)
 
     for requirement in job.requirements:
         hit = any(keyword.casefold() in resume for keyword in requirement.keywords)
         if hit:
+            excerpt = _evidence_excerpt(candidate.resume_text, requirement.keywords)
             if requirement.importance == "required":
                 required_hits += 1
             else:
                 preferred_hits += 1
-            matched.append(f"{candidate.candidate_name}'s resume supports: {requirement.label}.")
+            matched_requirements.append((requirement, excerpt))
+            matched.append(
+                f"{candidate.candidate_name}'s {evidence_label} supports: {requirement.label}."
+                + (f" Evidence: {excerpt}" if excerpt else "")
+            )
         else:
             missing.append(requirement.label)
 
-    required_total = max(1, sum(1 for item in job.requirements if item.importance == "required"))
-    preferred_total = max(1, sum(1 for item in job.requirements if item.importance == "preferred"))
-    skills_score = round((required_hits / required_total) * 100)
+    required_total = sum(1 for item in job.requirements if item.importance == "required")
+    preferred_total = sum(1 for item in job.requirements if item.importance == "preferred")
+    required_score = required_hits / max(1, required_total)
+    preferred_score = preferred_hits / preferred_total if preferred_total else 1
+    skills_score = round((required_score * 0.85 + preferred_score * 0.15) * 100)
     experience_score = 88 if "eight years" in resume or "six years" in resume else 68 if "five years" in resume else 55
     signal_score = _signal_score(candidate)
     rating_score = 50 if candidate.rating is None else min(100, candidate.rating * 20)
     overall = round(skills_score * 0.45 + experience_score * 0.25 + signal_score * 0.2 + rating_score * 0.1)
+    if candidate.resume_parse_status in {"missing", "failed"}:
+        overall = min(overall, 42)
+    elif candidate.resume_parse_status == "partial" and candidate.resume_text_length < 80:
+        overall = min(overall, 65)
 
     analysis = CandidateAnalysis(
         overall_score=overall,
         band=_band(overall),
+        confidence=_analysis_confidence(candidate),
         dimension_scores=[
-            DimensionScore(name="Requirement match", score=skills_score, rationale=f"{required_hits} of {required_total} required signals matched."),
+            DimensionScore(
+                name="Requirement match",
+                score=skills_score,
+                rationale=(
+                    f"{required_hits} of {required_total or 0} required signals and "
+                    f"{preferred_hits} of {preferred_total or 0} preferred signals matched."
+                ),
+            ),
             DimensionScore(name="Experience depth", score=experience_score, rationale="Estimated from resume seniority and domain language."),
             DimensionScore(name="Assessment and interview signals", score=signal_score, rationale="Positive and concern signals from BambooHR notes are weighted conservatively."),
             DimensionScore(name="BambooHR rating", score=rating_score, rationale="Uses the available BambooHR 1-5 candidate rating when present."),
@@ -335,17 +420,62 @@ def score_candidate(candidate: CandidateApplication, job: BambooHRJob) -> Candid
         matched_resume_evidence=matched[:6],
         missing_job_requirements=missing,
         risks_or_concerns=_risks(candidate, missing),
+        limitations=_analysis_limitations(candidate),
         signal_summary=_signal_summary(candidate),
         suggested_next_action=_next_action(overall),
-        interview_questions=_questions(job, missing),
+        interview_questions=_questions(job, candidate, missing, matched_requirements),
     )
     return candidate.model_copy(update={"analysis": analysis})
+
+
+def _rank_candidates(candidates: list[CandidateApplication]) -> list[CandidateApplication]:
+    return sorted(
+        candidates,
+        key=lambda candidate: (
+            candidate.analysis.overall_score if candidate.analysis else 0,
+            candidate.applied_at,
+        ),
+        reverse=True,
+    )
 
 
 def draft_writeback(request: DraftWritebackRequest) -> DraftWritebackRecord:
     record = DraftWritebackRecord(id=f"draft-{uuid4().hex[:12]}", **request.model_dump())
     WRITEBACKS.insert(0, record)
     return record
+
+
+def _comparison_evidence_label(candidate: CandidateApplication) -> str:
+    if candidate.resume_text_source == "demo_resume":
+        return "demo resume"
+    if candidate.resume_text_source == "bamboohr_attachment":
+        return "parsed resume"
+    if candidate.resume_text_source == "bamboohr_application":
+        return "BambooHR application text"
+    return "available profile text"
+
+
+def _analysis_confidence(candidate: CandidateApplication):
+    if candidate.resume_parse_status == "parsed":
+        return "high"
+    if candidate.resume_parse_status == "partial" and candidate.resume_text_length >= 80:
+        return "medium"
+    return "low"
+
+
+def _analysis_limitations(candidate: CandidateApplication) -> list[str]:
+    if candidate.resume_parse_status == "parsed":
+        return []
+    if candidate.resume_parse_status == "partial":
+        return [
+            "No parsed resume attachment text is available yet; this score uses BambooHR application/profile text."
+        ]
+    if candidate.resume_parse_status == "failed":
+        return [candidate.resume_parse_note or "Resume parsing failed for this application."]
+    return [
+        candidate.resume_parse_note
+        or "No resume or application text was available, so scoring is based only on BambooHR status, notes, and rating."
+    ]
 
 
 def _signal_score(candidate: CandidateApplication) -> int:
@@ -391,13 +521,85 @@ def _next_action(score: int) -> str:
     return "Do not advance without additional evidence from HR-confirmed screening."
 
 
-def _questions(job: BambooHRJob, missing: list[str]) -> list[str]:
-    prompts = [
-        f"Tell us about a recent project that maps closely to {job.title}.",
-        "Which BambooHR or ATS workflows have you personally administered?",
+def _sentences(text: str) -> list[str]:
+    normalized = _strip_markup(text)
+    return [
+        sentence.strip(" -\t")
+        for sentence in re.split(r"(?<=[.!?])\s+|\n+", normalized)
+        if sentence.strip(" -\t")
     ]
-    prompts.extend(f"Can you walk through your experience with {item.lower()}?" for item in missing[:2])
-    return prompts[:4]
+
+
+def _clip_text(text: str, limit: int = 150) -> str:
+    normalized = _strip_markup(text)
+    if len(normalized) <= limit:
+        return normalized
+    clipped = normalized[:limit].rsplit(" ", 1)[0].rstrip(" ,;:-")
+    return f"{clipped}..."
+
+
+def _evidence_excerpt(text: str, keywords: list[str], *, fallback: str = "") -> str:
+    lowered_keywords = [keyword.casefold() for keyword in keywords if keyword.strip()]
+    for sentence in _sentences(text):
+        sentence_lower = sentence.casefold()
+        if any(keyword in sentence_lower for keyword in lowered_keywords):
+            return _clip_text(sentence)
+    return _clip_text(fallback)
+
+
+def _questions(
+    job: BambooHRJob,
+    candidate: CandidateApplication,
+    missing: list[str],
+    matched_requirements: list[tuple[JobRequirement, str]],
+) -> list[str]:
+    questions: list[str] = []
+    first_match = next(
+        ((requirement, excerpt) for requirement, excerpt in matched_requirements if excerpt),
+        None,
+    )
+
+    if missing and first_match:
+        requirement, excerpt = first_match
+        questions.append(
+            f"Your CV shows {requirement.label.lower()} through \"{excerpt}\". "
+            f"How would you connect that experience to the missing or unclear {missing[0].lower()} requirement?"
+        )
+    elif first_match:
+        requirement, excerpt = first_match
+        questions.append(
+            f"Your CV mentions \"{excerpt}\" for {requirement.label.lower()}. "
+            "What was your direct ownership, scale, and measurable outcome?"
+        )
+
+    for item in missing[:2]:
+        questions.append(
+            f"The CV/application text does not show direct evidence for {item.lower()}. "
+            "What specific project, tool, certification, or outcome can you cite?"
+        )
+
+    for requirement, excerpt in matched_requirements[:2]:
+        if excerpt:
+            questions.append(
+                f"You mention \"{excerpt}\". Which parts did you personally own, and what changed because of your work?"
+            )
+
+    if candidate.resume_parse_status != "parsed":
+        questions.append(
+            "We do not have parsed resume attachment text for this candidate yet. "
+            f"Which CV section or BambooHR attachment should we use to verify fit for {job.title}?"
+        )
+
+    if not questions:
+        questions.append(
+            f"Which recent example from your CV best proves readiness for {job.title}, and what result did it produce?"
+        )
+
+    deduped: list[str] = []
+    for question in questions:
+        if question not in deduped:
+            deduped.append(question)
+    return deduped[:4]
 
 
 class BambooHRClient:
@@ -426,10 +628,63 @@ class BambooHRClient:
             response.raise_for_status()
             return response.json()
 
+    async def get_bytes(self, path_or_url: str) -> tuple[bytes, str]:
+        async with httpx.AsyncClient(
+            base_url=self.base_url,
+            auth=(self.api_key, "x"),
+            headers={"Accept": "application/pdf,text/plain,*/*"},
+            timeout=httpx.Timeout(20.0, connect=5.0),
+            trust_env=False,
+        ) as client:
+            response = await client.get(path_or_url)
+            response.raise_for_status()
+            return response.content, response.headers.get("content-type", "")
+
+    async def resume_text_from_application(
+        self, detail: dict[str, Any], applicant: dict[str, Any]
+    ) -> CandidateComparisonText:
+        references = _resume_download_references(detail, applicant)
+        if not references:
+            return CandidateComparisonText(
+                text="",
+                source="fallback",
+                status="missing",
+                note="No resume attachment URL was present in the BambooHR application payload.",
+            )
+
+        errors: list[str] = []
+        for reference in references:
+            try:
+                content, content_type = await self.get_bytes(reference)
+                text = _resume_text_from_bytes(content, content_type)
+            except Exception as exc:
+                errors.append(exc.__class__.__name__)
+                continue
+            if text:
+                return CandidateComparisonText(
+                    text=text,
+                    source="bamboohr_attachment",
+                    status="parsed",
+                    note="Fetched and parsed resume attachment text from BambooHR.",
+                )
+
+        error_note = ", ".join(errors[:3]) or "unsupported or empty resume content"
+        return CandidateComparisonText(
+            text="",
+            source="bamboohr_attachment",
+            status="failed",
+            note=f"Found BambooHR resume attachment reference, but parsing failed: {error_note}.",
+        )
+
 
 def _ensure_list(payload: Any) -> list[dict[str, Any]]:
     if isinstance(payload, list):
         return [item for item in payload if isinstance(item, dict)]
+    if isinstance(payload, dict):
+        for key in ("jobs", "applications", "items", "data"):
+            values = payload.get(key)
+            if isinstance(values, list):
+                return [item for item in values if isinstance(item, dict)]
     return []
 
 
@@ -450,6 +705,144 @@ def _dt(value: Any) -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _strip_markup(value: str) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", value)).strip()
+
+
+def _plain_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return _strip_markup(value)
+    if isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, list):
+        return " ".join(filter(None, (_plain_text(item) for item in value)))
+    if isinstance(value, dict):
+        preferred = (
+            value.get("text")
+            or value.get("plainText")
+            or value.get("parsedText")
+            or value.get("value")
+            or value.get("label")
+            or value.get("name")
+        )
+        return _plain_text(preferred)
+    return ""
+
+
+def _first_text(*values: Any) -> str:
+    for value in values:
+        text = _plain_text(value)
+        if text:
+            return text
+    return ""
+
+
+def _compact_join(*values: Any) -> str:
+    return " ".join(text for text in (_plain_text(value) for value in values) if text)
+
+
+def _resume_download_references(*payloads: dict[str, Any]) -> list[str]:
+    references: list[str] = []
+    url_fields = {
+        "url",
+        "href",
+        "downloadurl",
+        "download_url",
+        "fileurl",
+        "file_url",
+        "resumeurl",
+        "resume_url",
+        "resumedownloadurl",
+        "resume_download_url",
+    }
+
+    def walk(value: Any, *, resume_context: bool = False) -> None:
+        if isinstance(value, dict):
+            object_label = " ".join(
+                _plain_text(value.get(key))
+                for key in ("name", "label", "title", "filename", "fileName")
+            ).casefold()
+            object_context = resume_context or any(
+                token in object_label for token in ("resume", "cv")
+            )
+            for key, item in value.items():
+                normalized_key = key.replace("-", "_").casefold()
+                next_context = object_context or any(
+                    token in normalized_key
+                    for token in ("resume", "cv")
+                )
+                if isinstance(item, str) and (
+                    normalized_key in url_fields or normalized_key.endswith("_url")
+                ):
+                    candidate = item.strip()
+                    if next_context or _looks_like_resume_reference(candidate):
+                        references.append(candidate)
+                else:
+                    walk(item, resume_context=next_context)
+        elif isinstance(value, list):
+            for item in value:
+                walk(item, resume_context=resume_context)
+
+    for payload in payloads:
+        walk(payload)
+
+    deduped: list[str] = []
+    for reference in references:
+        if reference not in deduped:
+            deduped.append(reference)
+    return deduped
+
+
+def _looks_like_resume_reference(value: str) -> bool:
+    lowered = value.casefold()
+    if "resume" in lowered or re.search(r"(?:^|[/_.-])cv(?:[/_.-]|$)", lowered):
+        return True
+    return any(lowered.endswith(extension) for extension in (".pdf", ".txt", ".doc", ".docx"))
+
+
+def _resume_text_from_bytes(content: bytes, content_type: str = "") -> str:
+    normalized_type = content_type.partition(";")[0].strip().casefold()
+    if normalized_type == "application/pdf" or content.startswith(b"%PDF"):
+        return extract_pdf_text_result(content).text.strip()
+    if (
+        normalized_type
+        == "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        or content.startswith(b"PK")
+    ):
+        return _docx_text(content)
+    if normalized_type in {"text/plain", "text/csv", "application/json"}:
+        return content.decode("utf-8", errors="replace").strip()
+    if normalized_type in {"text/html", "application/xhtml+xml"}:
+        return ""
+    try:
+        decoded = content.decode("utf-8")
+    except UnicodeDecodeError:
+        return ""
+    if "\x00" in decoded:
+        return ""
+    return _strip_markup(decoded)
+
+
+def _docx_text(content: bytes) -> str:
+    try:
+        with zipfile.ZipFile(BytesIO(content)) as archive:
+            document_xml = archive.read("word/document.xml")
+    except (KeyError, zipfile.BadZipFile):
+        return ""
+    try:
+        root = ElementTree.fromstring(document_xml)
+    except ElementTree.ParseError:
+        return ""
+    chunks = [
+        node.text
+        for node in root.iter()
+        if node.tag.endswith("}t") and node.text
+    ]
+    return _strip_markup(" ".join(chunks))
+
+
 def _job_from_bamboohr(item: dict[str, Any]) -> BambooHRJob:
     job_id = int(item.get("id") or 0)
     title = _label(item.get("title"), "Untitled BambooHR job")
@@ -458,7 +851,12 @@ def _job_from_bamboohr(item: dict[str, Any]) -> BambooHRJob:
     status = _label(item.get("status"), "Open")
     lead = item.get("hiringLead") if isinstance(item.get("hiringLead"), dict) else {}
     hiring_lead = " ".join(part for part in [lead.get("firstName"), lead.get("lastName")] if part) or "Unassigned"
-    description = f"{title} in {department}. BambooHR status: {status}. Location: {location}."
+    description = _first_text(
+        item.get("description"),
+        item.get("jobDescription"),
+        item.get("postingDescription"),
+        item.get("descriptionHtml"),
+    ) or f"{title} in {department}. BambooHR status: {status}. Location: {location}."
     return BambooHRJob(
         id=f"bamboohr-job-{job_id}",
         bamboo_job_id=job_id,
@@ -471,36 +869,88 @@ def _job_from_bamboohr(item: dict[str, Any]) -> BambooHRJob:
         candidate_count=int(item.get("totalApplicantsCount") or 0),
         new_candidate_count=int(item.get("newApplicantsCount") or 0),
         description=description,
-        requirements=_requirements_from_text(title, department, description),
+        requirements=_requirements_from_text(title, department, location, description),
     )
+
+
+def _answer_text(item: dict[str, Any]) -> str:
+    question = _first_text(item.get("question"), item.get("label"))
+    answer = _first_text(item.get("answer"), item.get("value"))
+    if question and answer:
+        return f"{question}: {answer}"
+    return answer
+
+
+def _candidate_comparison_text(
+    detail: dict[str, Any], applicant: dict[str, Any]
+) -> CandidateComparisonText:
+    resume_payload = detail.get("resume") if isinstance(detail.get("resume"), dict) else {}
+    parsed_resume = _first_text(
+        detail.get("resumeText"),
+        detail.get("resume_text"),
+        detail.get("parsedResumeText"),
+        detail.get("resumePlainText"),
+        detail.get("resumeContent"),
+        resume_payload.get("text"),
+        resume_payload.get("plainText"),
+        resume_payload.get("parsedText"),
+    )
+    if parsed_resume:
+        return CandidateComparisonText(
+            text=parsed_resume,
+            source="bamboohr_attachment",
+            status="parsed",
+            note="Parsed resume attachment text was available for this application.",
+        )
+
+    answers = detail.get("questionsAndAnswers") if isinstance(detail.get("questionsAndAnswers"), list) else []
+    answer_text = " ".join(
+        text for text in (_answer_text(item) for item in answers if isinstance(item, dict)) if text
+    )
+    application_text = _compact_join(
+        answer_text,
+        detail.get("coverLetter"),
+        detail.get("applicationReferences"),
+        detail.get("desiredSalary"),
+        applicant.get("linkedinUrl"),
+        applicant.get("websiteUrl"),
+    )
+    if application_text:
+        return CandidateComparisonText(
+            text=application_text,
+            source="bamboohr_application",
+            status="partial",
+            note="Parsed resume attachment text is not available yet; using BambooHR application/profile text.",
+        )
+
+    return CandidateComparisonText(
+        text="",
+        source="fallback",
+        status="missing",
+        note="No resume attachment text or BambooHR application answers were available for comparison.",
+    )
+
+
+def _applicant_from_bamboohr(summary: dict[str, Any], detail: dict[str, Any]) -> dict[str, Any]:
+    applicant = detail.get("applicant") if isinstance(detail.get("applicant"), dict) else summary.get("applicant", {})
+    if isinstance(applicant, dict):
+        return applicant
+    return {}
 
 
 def _candidate_from_bamboohr(
-    summary: dict[str, Any], detail: dict[str, Any], job: BambooHRJob
+    summary: dict[str, Any],
+    detail: dict[str, Any],
+    job: BambooHRJob,
+    *,
+    applicant: dict[str, Any] | None = None,
+    comparison_text: CandidateComparisonText | None = None,
 ) -> CandidateApplication:
-    applicant = detail.get("applicant") if isinstance(detail.get("applicant"), dict) else summary.get("applicant", {})
-    if not isinstance(applicant, dict):
-        applicant = {}
+    applicant = applicant or _applicant_from_bamboohr(summary, detail)
     first = str(applicant.get("firstName") or "")
     last = str(applicant.get("lastName") or "")
     name = " ".join(part for part in [first, last] if part) or f"Candidate {summary.get('id')}"
-    answers = detail.get("questionsAndAnswers") if isinstance(detail.get("questionsAndAnswers"), list) else []
-    answer_text = " ".join(
-        f"{_label(item.get('question'))}: {_label(item.get('answer'))}"
-        for item in answers
-        if isinstance(item, dict)
-    )
-    resume_text = " ".join(
-        part
-        for part in [
-            answer_text,
-            str(detail.get("applicationReferences") or ""),
-            str(detail.get("desiredSalary") or ""),
-            str(applicant.get("linkedinUrl") or ""),
-            str(applicant.get("websiteUrl") or ""),
-        ]
-        if part
-    ) or "No resume text extracted yet. Resume file download/parsing is the next integration step."
+    comparison_text = comparison_text or _candidate_comparison_text(detail, applicant)
     comment_count = int(detail.get("commentCount") or 0)
     email_count = int(detail.get("emailCount") or 0)
     status_payload = detail.get("status") if isinstance(detail.get("status"), dict) else summary.get("status", {})
@@ -516,7 +966,10 @@ def _candidate_from_bamboohr(
         status=current_status,
         rating=detail.get("rating") or summary.get("rating"),
         applied_at=_dt(detail.get("appliedDate") or summary.get("appliedDate")),
-        resume_text=resume_text,
+        resume_text=comparison_text.text,
+        resume_text_source=comparison_text.source,
+        resume_parse_status=comparison_text.status,
+        resume_parse_note=comparison_text.note,
         signals=[
             CandidateSignal(source="status", label="BambooHR status", value=current_status),
             CandidateSignal(source="comment", label="Comment count", value=f"{comment_count} comments"),

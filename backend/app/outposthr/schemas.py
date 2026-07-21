@@ -3,13 +3,21 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from ..models import ApiModel
 
 
 ScoreBand = Literal["strong", "qualified", "review", "low"]
 DraftWritebackType = Literal["comment", "status"]
+ResumeParseStatus = Literal["parsed", "partial", "missing", "failed"]
+ResumeTextSource = Literal[
+    "demo_resume",
+    "bamboohr_attachment",
+    "bamboohr_application",
+    "fallback",
+]
+AnalysisConfidence = Literal["high", "medium", "low"]
 
 
 class BambooHREndpoint(ApiModel):
@@ -56,10 +64,12 @@ class DimensionScore(ApiModel):
 class CandidateAnalysis(ApiModel):
     overall_score: int = Field(ge=0, le=100)
     band: ScoreBand
+    confidence: AnalysisConfidence = "medium"
     dimension_scores: list[DimensionScore]
     matched_resume_evidence: list[str]
     missing_job_requirements: list[str]
     risks_or_concerns: list[str]
+    limitations: list[str] = Field(default_factory=list, max_length=10)
     signal_summary: str
     suggested_next_action: str
     interview_questions: list[str]
@@ -76,9 +86,21 @@ class CandidateApplication(ApiModel):
     status: str
     rating: int | None = Field(default=None, ge=1, le=5)
     applied_at: datetime
-    resume_text: str
+    resume_text: str = ""
+    resume_text_source: ResumeTextSource = "fallback"
+    resume_parse_status: ResumeParseStatus = "missing"
+    resume_parse_note: str = Field(
+        default="No parsed resume text is available for this application.",
+        max_length=500,
+    )
+    resume_text_length: int = Field(default=0, ge=0)
     signals: list[CandidateSignal]
     analysis: CandidateAnalysis | None = None
+
+    @model_validator(mode="after")
+    def update_resume_text_length(self):
+        self.resume_text_length = len(self.resume_text.strip())
+        return self
 
 
 class ScoreRun(ApiModel):

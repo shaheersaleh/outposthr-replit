@@ -3,6 +3,7 @@
 import {
   Activity,
   AlertCircle,
+  ArrowLeft,
   ArrowRight,
   BarChart3,
   BriefcaseBusiness,
@@ -20,7 +21,8 @@ import {
   MapPin,
   Menu,
   MessageSquareText,
-  MoreHorizontal,
+  MinusCircle,
+  PlusCircle,
   RefreshCw,
   Search,
   ShieldCheck,
@@ -36,7 +38,7 @@ import { outpostHrApi } from "../lib/api";
 
 const navItems = [
   { id: "dashboard", label: "Dashboard", icon: LayoutDashboard },
-  { id: "jobs", label: "BambooHR Jobs", icon: BriefcaseBusiness },
+  { id: "jobs", label: "Jobs & Applicants", icon: BriefcaseBusiness },
   { id: "writebacks", label: "Writeback Drafts", icon: ListChecks },
 ];
 
@@ -79,6 +81,32 @@ function scoreRoute(score = 0) {
   return "Unscored";
 }
 
+function resumeStatus(candidate) {
+  if (candidate.resumeParseStatus === "parsed") {
+    return { label: "Parsed resume", tone: "parsed" };
+  }
+  if (candidate.resumeParseStatus === "partial") {
+    return { label: "Application text only", tone: "partial" };
+  }
+  if (candidate.resumeParseStatus === "failed") {
+    return { label: "Resume parse failed", tone: "failed" };
+  }
+  return { label: "Resume missing", tone: "missing" };
+}
+
+function resumeSourceLabel(source) {
+  if (source === "demo_resume") return "Demo resume";
+  if (source === "bamboohr_attachment") return "BambooHR attachment";
+  if (source === "bamboohr_application") return "BambooHR application";
+  return "No comparison text";
+}
+
+function confidenceLabel(confidence) {
+  if (confidence === "high") return "High";
+  if (confidence === "medium") return "Medium";
+  return "Low";
+}
+
 function Button({ children, variant = "primary", className = "", ...props }) {
   return (
     <button className={`button button-${variant} ${className}`} type="button" {...props}>
@@ -113,7 +141,7 @@ function PageHeading({ eyebrow, title, description, action }) {
 }
 
 export default function OutpostHRPage() {
-  const [view, setView] = useState("dashboard");
+  const [view, setView] = useState("jobs");
   const [workspace, setWorkspace] = useState(fallbackWorkspace);
   const [selectedJobId, setSelectedJobId] = useState("");
   const [expandedCandidateId, setExpandedCandidateId] = useState("");
@@ -121,6 +149,8 @@ export default function OutpostHRPage() {
   const [query, setQuery] = useState("");
   const [sortMode, setSortMode] = useState("score-desc");
   const [loading, setLoading] = useState(true);
+  const [candidateLoading, setCandidateLoading] = useState(false);
+  const [candidateError, setCandidateError] = useState("");
   const [scoring, setScoring] = useState(false);
   const [toast, setToast] = useState("");
 
@@ -132,10 +162,10 @@ export default function OutpostHRPage() {
         if (!active) return;
         const data = payload.data || fallbackWorkspace;
         setWorkspace(data);
-        setSelectedJobId(data.jobs?.[0]?.id || "");
-        setExpandedCandidateId(data.candidates?.[0]?.id || "");
+        setSelectedJobId("");
+        setExpandedCandidateId("");
       })
-      .catch(() => setToast("Backend unavailable. Start the OutpostHR API to load BambooHR data."))
+      .catch(() => setToast("Backend unavailable. Start the OutpostHR API to load BambooHR jobs."))
       .finally(() => active && setLoading(false));
     return () => {
       active = false;
@@ -143,9 +173,46 @@ export default function OutpostHRPage() {
   }, []);
 
   const selectedJob = useMemo(
-    () => workspace.jobs.find((job) => job.id === selectedJobId) || workspace.jobs[0],
+    () => workspace.jobs.find((job) => job.id === selectedJobId),
     [workspace.jobs, selectedJobId],
   );
+
+  useEffect(() => {
+    if (!selectedJobId || loading) return undefined;
+
+    let active = true;
+    setCandidateLoading(true);
+    setCandidateError("");
+    setExpandedCandidateId("");
+
+    outpostHrApi
+      .candidates(selectedJobId)
+      .then((payload) => {
+        if (!active) return;
+        const data = payload.data || {};
+        const job = data.job;
+        const candidates = data.candidates || [];
+        setWorkspace((current) => ({
+          ...current,
+          jobs: job
+            ? current.jobs.map((item) => (item.id === job.id ? job : item))
+            : current.jobs,
+          candidates: [
+            ...current.candidates.filter((candidate) => candidate.jobId !== selectedJobId),
+            ...candidates,
+          ],
+        }));
+      })
+      .catch((error) => {
+        if (!active) return;
+        setCandidateError(error.message || "Could not load applications for this BambooHR job.");
+      })
+      .finally(() => active && setCandidateLoading(false));
+
+    return () => {
+      active = false;
+    };
+  }, [selectedJobId, loading]);
 
   const selectedCandidates = useMemo(() => {
     const normalizedQuery = query.trim().toLowerCase();
@@ -154,7 +221,16 @@ export default function OutpostHRPage() {
       .filter((candidate) => (candidate.analysis?.overallScore || 0) >= minimumScore)
       .filter((candidate) => {
         if (!normalizedQuery) return true;
-        return `${candidate.candidateName} ${candidate.email} ${candidate.status} ${candidate.source}`
+        return [
+          candidate.candidateName,
+          candidate.email,
+          candidate.status,
+          candidate.source,
+          candidate.resumeParseStatus,
+          candidate.resumeTextSource,
+          ...(candidate.analysis?.missingJobRequirements || []),
+        ]
+          .join(" ")
           .toLowerCase()
           .includes(normalizedQuery);
       })
@@ -178,16 +254,26 @@ export default function OutpostHRPage() {
   async function scoreCandidates(jobId = selectedJob?.id) {
     if (!jobId) return;
     setScoring(true);
+    setCandidateError("");
     try {
       const payload = await outpostHrApi.scoreJob(jobId);
       const scored = payload.data?.candidates || [];
+      const scoredJob = payload.data?.job;
       setWorkspace((current) => ({
         ...current,
-        candidates: current.candidates.map((candidate) => scored.find((item) => item.id === candidate.id) || candidate),
+        jobs: scoredJob
+          ? current.jobs.map((job) => (job.id === scoredJob.id ? scoredJob : job))
+          : current.jobs,
+        candidates: [
+          ...current.candidates.filter((candidate) => candidate.jobId !== jobId),
+          ...scored,
+        ],
       }));
-      setToast(`Scored ${scored.length} BambooHR candidates.`);
+      setExpandedCandidateId("");
+      setToast(`Ranked ${scored.length} BambooHR applications.`);
     } catch {
-      setToast("Could not score candidates. Check the backend and try again.");
+      setCandidateError("Could not rank applications. Check the backend and try again.");
+      setToast("Could not rank applications. Check the backend and try again.");
     } finally {
       setScoring(false);
     }
@@ -271,6 +357,8 @@ export default function OutpostHRPage() {
             </div>
           ) : view === "jobs" ? (
             <JobsView
+              candidateError={candidateError}
+              candidateLoading={candidateLoading}
               candidates={selectedCandidates}
               draftWriteback={draftWriteback}
               expandedCandidateId={expandedCandidateId}
@@ -414,6 +502,8 @@ function Metric({ icon: Icon, label, value, helper, tone }) {
 }
 
 function JobsView({
+  candidateError,
+  candidateLoading,
   candidates,
   draftWriteback,
   expandedCandidateId,
@@ -430,54 +520,113 @@ function JobsView({
   sortMode,
   workspace,
 }) {
-  return (
-    <div className="jobs-layout">
-      <aside className="filter-panel">
-        <div className="filter-head">
-          <h2><Filter size={16} /> Filters</h2>
-          <button onClick={() => setMinimumScore(0)} type="button">Reset</button>
-        </div>
-        <label className="field-label">BAMBOOHR JOB</label>
-        <div className="select-shell">
-          <BriefcaseBusiness size={15} />
-          <select value={selectedJob?.id || ""} onChange={(event) => setSelectedJobId(event.target.value)}>
-            {workspace.jobs.map((job) => (
-              <option key={job.id} value={job.id}>{job.title}</option>
-            ))}
-          </select>
-          <ChevronDown size={14} />
-        </div>
-        <label className="field-label">CANDIDATE SEARCH</label>
-        <div className="input-shell">
-          <Search size={15} />
-          <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Name, status, source" />
-        </div>
-        <div className="range-label">
-          <label>MINIMUM SCORE</label>
-          <b>{minimumScore}%</b>
-        </div>
-        <input className="range" type="range" min="0" max="95" step="5" value={minimumScore} onChange={(event) => setMinimumScore(Number(event.target.value))} />
-        <label className="field-label">INCLUDED SIGNALS</label>
-        <div className="check-list">
-          <label><input type="checkbox" checked readOnly /> Resume evidence <span>ON</span></label>
-          <label><input type="checkbox" checked readOnly /> Interviews and notes <span>ON</span></label>
-          <label><input type="checkbox" checked readOnly /> Ratings/statuses <span>ON</span></label>
-        </div>
-      </aside>
+  const selectedRequirements = selectedJob?.requirements || [];
 
-      <section className="jobs-content">
+  if (!selectedJob) {
+    return (
+      <div className="content-wrap jobs-flow">
         <PageHeading
-          eyebrow="LIVE BAMBOOHR CANDIDATE FEED"
-          title={selectedJob?.title || "Candidates worth attention."}
-          description="Candidate list, score chips, filtering, and expanded match evidence using the original Outpost job-card surface."
-          action={<Button onClick={() => scoreCandidates()} disabled={scoring}><RefreshCw className={scoring ? "spin" : ""} size={15} /> {scoring ? "Scoring..." : "Score Candidates"}</Button>}
+          eyebrow="BAMBOOHR JOB OPENINGS"
+          title="Select a job opening."
+          description="These are the jobs returned by BambooHR. Open one to load and rank the applications for that job."
+          action={<span className="job-count-pill">{workspace.jobs.length} jobs</span>}
         />
-        <div className="results-bar">
-          <div>
-            <b>{candidates.length}</b>
-            <span>candidates visible</span>
-            <span>· BambooHR job {selectedJob?.bambooJobId}</span>
+
+        {workspace.jobs.length ? (
+          <div className="job-opening-list">
+            {workspace.jobs.map((job) => (
+              <button
+                className="job-opening-card"
+                key={job.id}
+                onClick={() => {
+                  setSelectedJobId(job.id);
+                  setExpandedCandidateId("");
+                  setMinimumScore(0);
+                  setQuery("");
+                }}
+                type="button"
+              >
+                <span className="job-opening-icon"><BriefcaseBusiness size={18} /></span>
+                <div className="job-opening-copy">
+                  <h2>{job.title}</h2>
+                  <p>{job.department} · {job.location} · Hiring lead {job.hiringLead}</p>
+                  <div>
+                    <span>{job.status}</span>
+                    <span>BambooHR job {job.bambooJobId}</span>
+                    <span>Posted {formatDate(job.postedAt)}</span>
+                  </div>
+                </div>
+                <div className="job-opening-count">
+                  <strong>{job.candidateCount}</strong>
+                  <span>applications</span>
+                  <small>{job.newCandidateCount} new</small>
+                </div>
+                <ChevronRight size={19} />
+              </button>
+            ))}
           </div>
+        ) : (
+          <div className="empty-state compact">
+            <BriefcaseBusiness size={22} />
+            <h3>No BambooHR jobs returned</h3>
+            <p>Check BambooHR credentials and ATS permissions, then reload this page.</p>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <div className="content-wrap jobs-flow">
+      <PageHeading
+        eyebrow="RANKED APPLICATIONS"
+        title={selectedJob.title}
+        description={`${selectedJob.department} · ${selectedJob.location} · Hiring lead ${selectedJob.hiringLead}`}
+        action={
+          <div className="heading-actions">
+            <Button
+              onClick={() => {
+                setSelectedJobId("");
+                setExpandedCandidateId("");
+              }}
+              variant="secondary"
+            >
+              <ArrowLeft size={15} /> All jobs
+            </Button>
+            <Button onClick={() => scoreCandidates()} disabled={candidateLoading || scoring}>
+              <RefreshCw className={candidateLoading || scoring ? "spin" : ""} size={15} />
+              {candidateLoading || scoring ? "Ranking..." : "Refresh ranking"}
+            </Button>
+          </div>
+        }
+      />
+
+      <div className="job-context-strip">
+        <span><BriefcaseBusiness size={13} /> BambooHR job {selectedJob.bambooJobId}</span>
+        <span><UserRound size={13} /> {selectedJob.candidateCount} applications</span>
+        <span><Clock3 size={13} /> Posted {formatDate(selectedJob.postedAt)}</span>
+        {selectedRequirements.slice(0, 3).map((requirement) => (
+          <span key={requirement.label}><Target size={13} /> {requirement.label}</span>
+        ))}
+      </div>
+
+      <div className="card applicant-toolbar">
+        <div className="toolbar-search">
+          <label className="field-label">CANDIDATE SEARCH</label>
+          <div className="input-shell">
+            <Search size={15} />
+            <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Name, status, source" />
+          </div>
+        </div>
+        <div className="toolbar-score">
+          <div className="range-label">
+            <label>MINIMUM SCORE</label>
+            <b>{minimumScore}%</b>
+          </div>
+          <input className="range" type="range" min="0" max="95" step="5" value={minimumScore} onChange={(event) => setMinimumScore(Number(event.target.value))} />
+        </div>
+        <div className="toolbar-sort">
+          <label className="field-label">SORT</label>
           <div className="sort-select">
             <SlidersHorizontal size={14} />
             <select value={sortMode} onChange={(event) => setSortMode(event.target.value)}>
@@ -487,30 +636,86 @@ function JobsView({
             </select>
           </div>
         </div>
+        <button
+          className="clear-filter-button"
+          onClick={() => {
+            setMinimumScore(0);
+            setQuery("");
+          }}
+          type="button"
+        >
+          <Filter size={14} /> Clear
+        </button>
+      </div>
+
+      <div className="results-bar">
+        <div>
+          <b>{candidates.length}</b>
+          <span>{candidateLoading ? "loading applications" : "ranked applications"}</span>
+          <span>· BambooHR job {selectedJob.bambooJobId}</span>
+        </div>
+      </div>
+
+      {candidateError ? (
+        <div className="empty-state compact">
+          <AlertCircle size={22} />
+          <h3>Applications could not load</h3>
+          <p>{candidateError}</p>
+          <Button onClick={() => scoreCandidates()} variant="secondary">
+            <RefreshCw size={14} /> Try again
+          </Button>
+        </div>
+      ) : candidateLoading ? (
+        <div className="empty-state compact">
+          <RefreshCw className="spin" size={22} />
+          <h3>Loading applications</h3>
+          <p>{selectedJob.title}</p>
+        </div>
+      ) : candidates.length ? (
         <div className="job-list">
-          {candidates.map((candidate) => (
+          {candidates.map((candidate, index) => (
             <CandidateCard
               candidate={candidate}
               draftWriteback={draftWriteback}
               expanded={candidate.id === expandedCandidateId}
               key={candidate.id}
               onToggle={() => setExpandedCandidateId(candidate.id === expandedCandidateId ? "" : candidate.id)}
+              rank={index + 1}
             />
           ))}
         </div>
-      </section>
+      ) : (
+        <div className="empty-state compact">
+          <UserRound size={22} />
+          <h3>No applications returned</h3>
+          <p>{selectedJob.title}</p>
+        </div>
+      )}
     </div>
   );
 }
 
-function CandidateCard({ candidate, draftWriteback, expanded, onToggle }) {
+function CandidateCard({ candidate, draftWriteback, expanded, onToggle, rank }) {
   const analysis = candidate.analysis;
   const score = analysis?.overallScore || 0;
   const tone = scoreTone(score);
+  const resume = resumeStatus(candidate);
+  const comparisonLength = candidate.resumeTextLength || 0;
 
   return (
     <article className={`card job-card job-${tone === "excellent" ? "cyan" : tone === "good" ? "violet" : "amber"} ${expanded ? "expanded" : ""}`}>
-      <button className="job-main" onClick={onToggle} type="button">
+      <div
+        className="job-main"
+        onClick={onToggle}
+        onKeyDown={(event) => {
+          if (event.key === "Enter" || event.key === " ") {
+            event.preventDefault();
+            onToggle();
+          }
+        }}
+        role="button"
+        tabIndex={0}
+      >
         <span className="company-mark">{initials(candidate.candidateName)}</span>
         <div className="job-title">
           <div>
@@ -520,22 +725,62 @@ function CandidateCard({ candidate, draftWriteback, expanded, onToggle }) {
           <p><MapPin size={12} /> <b>{candidate.status}</b> · {candidate.source} · Applied {formatDate(candidate.appliedAt)}</p>
         </div>
         <div className="job-meta">
-          <span><FileText size={13} /> Resume parsed</span>
+          <span className={`resume-state resume-state-${resume.tone}`}><FileText size={13} /> {resume.label}</span>
           <span><MessageSquareText size={13} /> {candidate.signals.length} signals</span>
+          <span><Gauge size={13} /> {confidenceLabel(analysis?.confidence)} confidence</span>
           <span><Clock3 size={13} /> BambooHR app {candidate.bambooApplicationId}</span>
         </div>
         <div className="job-score-cell">
-          <span><Sparkles size={10} /> OutpostHR</span>
+          <span><Sparkles size={10} /> Rank #{rank}</span>
           <b className={`score-ring score-md score-${tone}`}>{score || "--"}</b>
         </div>
-        <MoreHorizontal size={18} />
-      </button>
+        <button
+          aria-expanded={expanded}
+          aria-label={`${expanded ? "Collapse" : "Expand"} ${candidate.candidateName} details`}
+          className="dropdown-button"
+          onClick={(event) => {
+            event.stopPropagation();
+            onToggle();
+          }}
+          type="button"
+        >
+          <ChevronDown className="job-chevron" size={18} />
+        </button>
+      </div>
       {expanded && analysis ? (
         <div className="job-details">
           <div className="detail-grid">
             <div>
+              <span className="eyebrow">PLUS · MATCHING QUALIFICATIONS</span>
+              <ul>
+                {analysis.matchedResumeEvidence.length ? analysis.matchedResumeEvidence.map((item) => (
+                  <li key={item}><PlusCircle size={13} /> {item}</li>
+                )) : (
+                  <li className="missing"><AlertCircle size={13} /> No direct resume evidence found in the available comparison text.</li>
+                )}
+              </ul>
+            </div>
+            <div>
+              <span className="eyebrow">MINUS · MISSING QUALIFICATIONS</span>
+              <ul>
+                {(analysis.missingJobRequirements.length ? analysis.missingJobRequirements : analysis.risksOrConcerns).map((item) => (
+                  <li className="missing" key={item}><MinusCircle size={13} /> {item}</li>
+                ))}
+                {(analysis.limitations || []).map((item) => (
+                  <li className="missing" key={item}><MinusCircle size={13} /> {item}</li>
+                ))}
+              </ul>
+            </div>
+          </div>
+          <div className="detail-grid">
+            <div>
               <span className="eyebrow">MATCH BREAKDOWN</span>
               <p>{analysis.signalSummary}</p>
+              <div className={`comparison-note comparison-${resume.tone}`}>
+                <strong>{resume.label}</strong>
+                <span>{resumeSourceLabel(candidate.resumeTextSource)} · {comparisonLength} chars · {confidenceLabel(analysis.confidence)} confidence</span>
+                <p>{candidate.resumeParseNote}</p>
+              </div>
               <ul>
                 {analysis.dimensionScores.map((dimension) => (
                   <li key={dimension.name}>
@@ -546,28 +791,14 @@ function CandidateCard({ candidate, draftWriteback, expanded, onToggle }) {
               </ul>
             </div>
             <div>
-              <span className="eyebrow">RESUME EVIDENCE</span>
-              <ul>
-                {analysis.matchedResumeEvidence.map((item) => (
-                  <li key={item}><CheckCircle2 size={13} /> {item}</li>
-                ))}
-              </ul>
-              <span className="eyebrow">MISSING OR RISK SIGNALS</span>
-              <ul>
-                {(analysis.missingJobRequirements.length ? analysis.missingJobRequirements : analysis.risksOrConcerns).map((item) => (
-                  <li className="missing" key={item}><AlertCircle size={13} /> {item}</li>
-                ))}
-              </ul>
-            </div>
-          </div>
-          <div className="detail-grid">
-            <div>
               <span className="eyebrow">SUGGESTED NEXT ACTION</span>
               <p>{analysis.suggestedNextAction}</p>
               <Button variant="secondary" onClick={() => draftWriteback(candidate)}>
                 <MessageSquareText size={15} /> Draft BambooHR comment
               </Button>
             </div>
+          </div>
+          <div className="detail-grid detail-grid-single">
             <div>
               <span className="eyebrow">INTERVIEW QUESTIONS</span>
               <ul>
