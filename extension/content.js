@@ -27,6 +27,10 @@
     fixedPlacements: new Map(),
   };
 
+  const BAMBOO_LAST_EMAIL_COLUMN_WIDTH = 180;
+  const BAMBOO_SCORE_COLUMN_WIDTH = 72;
+  const BAMBOO_NATIVE_ACTION_COLUMN_WIDTH = 104;
+
   const root = document.createElement("section");
   root.id = "outposthr-bamboo-extension";
   root.setAttribute("aria-label", "OutpostHR BambooHR extension");
@@ -731,7 +735,11 @@
     ensureRankButton();
     removeRankedCandidatesPanels();
     if (isBambooCandidateTableVisible()) {
-      annotateBambooCandidateColumns();
+      if (rankedScoresVisibleForCurrentJob()) {
+        annotateBambooCandidateColumns();
+      } else {
+        clearBambooCandidateColumnLayout();
+      }
       annotateBambooCandidateRows();
     } else {
       clearBambooCandidateColumnLayout();
@@ -1653,24 +1661,33 @@
     if (!cell) return;
     row.classList.add("oph-bamboo-candidate-layout-row");
     cell.classList.add(isHeader ? "oph-bamboo-last-email-header" : "oph-bamboo-last-email-cell");
-    if (/^(TD|TH)$/i.test(cell.tagName) && cell.getAttribute("width") !== "118px") {
-      cell.setAttribute("width", "118px");
-    }
-    if (isHeader) applyNativeActionHeaderLayout(cells[index + 1]);
+    setOutpostCellWidth(cell, BAMBOO_LAST_EMAIL_COLUMN_WIDTH);
+    if (isHeader) ensureScoreHeaderCell(row, cells[index + 1]);
     tightenGridColumn(row, index);
   }
 
-  function applyNativeActionHeaderLayout(cell) {
-    if (!cell || !/^(TD|TH)$/i.test(cell.tagName)) return;
-    cell.classList.add("oph-bamboo-native-actions-cell");
-    if (cell.getAttribute("width") !== "104px") {
-      cell.setAttribute("width", "104px");
+  function ensureScoreHeaderCell(row, nativeActionCell) {
+    if (!/^(TR)$/i.test(row.tagName)) return null;
+    const actionCell = nativeCandidateActionTableCell(row) || nativeActionCell;
+    if (!actionCell || actionCell.classList.contains("oph-bamboo-score-header")) return null;
+    actionCell.classList.add("oph-bamboo-native-actions-cell");
+    setOutpostCellWidth(actionCell, BAMBOO_NATIVE_ACTION_COLUMN_WIDTH);
+
+    let scoreHeader = row.querySelector(":scope > .oph-bamboo-score-header");
+    if (!scoreHeader) {
+      scoreHeader = document.createElement(actionCell.tagName === "TH" ? "th" : "td");
+      scoreHeader.className = "oph-bamboo-score-header";
+      scoreHeader.textContent = "Score";
+      row.insertBefore(scoreHeader, actionCell);
     }
+    setOutpostCellWidth(scoreHeader, BAMBOO_SCORE_COLUMN_WIDTH);
+    return scoreHeader;
   }
 
   function columnChildren(row) {
     return [...row.children]
       .filter((child) => {
+        if (child.classList.contains("oph-bamboo-score-header")) return false;
         if (child.classList.contains("oph-bamboo-row-actions")) return false;
         if (child.classList.contains("oph-bamboo-candidate-detail")) return false;
         const rect = child.getBoundingClientRect();
@@ -1689,7 +1706,7 @@
     if (!row.dataset.ophOriginalGridTemplateColumns) {
       row.dataset.ophOriginalGridTemplateColumns = row.style.gridTemplateColumns || "__unset__";
     }
-    columns[index] = "minmax(88px, 118px)";
+    columns[index] = `${BAMBOO_LAST_EMAIL_COLUMN_WIDTH}px`;
     const nextTemplate = columns.join(" ");
     if (row.style.gridTemplateColumns !== nextTemplate) {
       row.style.gridTemplateColumns = nextTemplate;
@@ -1698,8 +1715,10 @@
 
   function clearBambooCandidateColumnLayout() {
     document.querySelectorAll(".oph-bamboo-last-email-header, .oph-bamboo-last-email-cell").forEach((element) => {
+      restoreOutpostCellWidth(element);
       element.classList.remove("oph-bamboo-last-email-header", "oph-bamboo-last-email-cell");
     });
+    document.querySelectorAll(".oph-bamboo-score-header").forEach((element) => element.remove());
     document.querySelectorAll(".oph-bamboo-candidate-layout-row").forEach((row) => {
       row.classList.remove("oph-bamboo-candidate-layout-row");
       if (row.dataset.ophOriginalGridTemplateColumns) {
@@ -1736,6 +1755,7 @@
         dataMode: state.dataMode,
       });
       const existingCell = row.querySelector(".oph-bamboo-row-actions");
+      if (!showScores) continue;
       ensureNativeActionCellLayout(row);
       if (existingCell?.dataset.ophSignature === signature) {
         rankedRows.push({ row, candidate, rank });
@@ -1748,7 +1768,7 @@
       row.classList.add("oph-bamboo-candidate-row");
       const cell = document.createElement(row.tagName === "TR" ? "td" : "div");
       cell.className = "oph-bamboo-row-actions";
-      if (row.tagName === "TR") cell.setAttribute("width", "72px");
+      if (row.tagName === "TR") cell.setAttribute("width", `${BAMBOO_SCORE_COLUMN_WIDTH}px`);
       cell.classList.toggle("is-pending", !showScores);
       cell.dataset.ophSignature = signature;
       const tone = scoreTone(score);
@@ -1767,6 +1787,10 @@
       insertRankCell(row, cell);
       rankedRows.push({ row, candidate, rank });
     }
+    if (!showScores) {
+      clearBambooCandidateAnnotations();
+      return;
+    }
     reorderRankedCandidateRows(rankedRows);
   }
 
@@ -1776,6 +1800,7 @@
 
   function clearNativeActionHelpers(scope = document) {
     scope.querySelectorAll?.(".oph-bamboo-native-actions, .oph-bamboo-native-actions-cell").forEach((element) => {
+      restoreOutpostCellWidth(element);
       element.classList.remove("oph-bamboo-native-actions", "oph-bamboo-native-actions-cell");
     });
   }
@@ -1784,12 +1809,31 @@
     const cell = nativeCandidateActionTableCell(row);
     if (!cell) return null;
     cell.classList.add("oph-bamboo-native-actions-cell");
-    if (cell.getAttribute("width") !== "104px") {
-      cell.setAttribute("width", "104px");
-    }
+    setOutpostCellWidth(cell, BAMBOO_NATIVE_ACTION_COLUMN_WIDTH);
     const action = nativeCandidateActionAnchor(row, cell);
     action?.classList.add("oph-bamboo-native-actions");
     return cell;
+  }
+
+  function setOutpostCellWidth(cell, width) {
+    if (!cell || !/^(TD|TH)$/i.test(cell.tagName)) return;
+    if (!cell.dataset.ophOriginalWidth) {
+      cell.dataset.ophOriginalWidth = cell.getAttribute("width") || "__unset__";
+    }
+    const next = `${width}px`;
+    if (cell.getAttribute("width") !== next) {
+      cell.setAttribute("width", next);
+    }
+  }
+
+  function restoreOutpostCellWidth(cell) {
+    if (!cell?.dataset?.ophOriginalWidth) return;
+    if (cell.dataset.ophOriginalWidth === "__unset__") {
+      cell.removeAttribute("width");
+    } else {
+      cell.setAttribute("width", cell.dataset.ophOriginalWidth);
+    }
+    delete cell.dataset.ophOriginalWidth;
   }
 
   function clearBambooCandidateAnnotations() {

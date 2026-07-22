@@ -823,13 +823,13 @@
 
 .oph-bamboo-last-email-header,
 .oph-bamboo-last-email-cell {
-  flex: 0 1 118px !important;
-  max-width: 118px !important;
-  min-width: 88px !important;
+  flex: 0 0 180px !important;
+  max-width: 180px !important;
+  min-width: 180px !important;
   overflow: hidden !important;
   text-overflow: ellipsis !important;
   white-space: nowrap !important;
-  width: 118px !important;
+  width: 180px !important;
 }
 
 .oph-bamboo-last-email-cell {
@@ -904,6 +904,14 @@ tr > .oph-bamboo-row-actions {
   min-width: 72px !important;
   text-align: center;
   white-space: nowrap;
+  width: 72px !important;
+}
+
+td.oph-bamboo-score-header,
+th.oph-bamboo-score-header {
+  max-width: 72px !important;
+  min-width: 72px !important;
+  text-align: center !important;
   width: 72px !important;
 }
 
