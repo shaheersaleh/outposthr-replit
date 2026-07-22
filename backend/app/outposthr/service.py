@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+from contextlib import redirect_stderr
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import hashlib
 import html
 import json
 import os
-from io import BytesIO
+from io import BytesIO, StringIO
 from pathlib import Path
 import re
 import shutil
@@ -18,9 +20,12 @@ from xml.etree import ElementTree
 
 import httpx
 from bs4 import BeautifulSoup
+from pypdf import PdfReader
 
 from ..config import Settings
+from ..onboarding.agent import parse_resume_with_agent
 from ..onboarding.parser import extract_pdf_text_result
+from ..onboarding.schemas import ProfileDraft
 from .schemas import (
     BambooHREndpoint,
     BambooHRJob,
@@ -43,6 +48,8 @@ class CandidateComparisonText:
     source: str
     status: str
     note: str
+    raw_text: str = ""
+    parsed_draft: dict[str, Any] | None = None
 
 
 BAMBOOHR_ATS_ENDPOINTS = [
@@ -354,6 +361,7 @@ async def bamboohr_candidates_for_job(
                 and downloaded_text.status == "failed"
             ):
                 comparison_text = downloaded_text
+        comparison_text = await _agent_parsed_comparison_text(comparison_text)
         applications.append(
             score_candidate(
                 _candidate_from_bamboohr(
@@ -413,10 +421,19 @@ async def score_job_for_settings(job_id: str, settings: Settings | None = None):
 async def resume_file_for_application(
     application_id: str, settings: Settings | None = None
 ) -> tuple[bytes, str, str]:
+    content, content_type, filename = await original_resume_file_for_application(
+        application_id, settings
+    )
+    return _pdf_resume_preview(_numeric_application_id(application_id), content, content_type, filename)
+
+
+async def original_resume_file_for_application(
+    application_id: str, settings: Settings | None = None
+) -> tuple[bytes, str, str]:
     numeric_id = _numeric_application_id(application_id)
     cached = _read_resume_cache(numeric_id)
     if cached:
-        return _pdf_resume_preview(numeric_id, *cached)
+        return cached
 
     if not settings or settings.outposthr_integration_mode != "bamboohr":
         raise KeyError(application_id)
@@ -430,12 +447,33 @@ async def resume_file_for_application(
             continue
         filename = _resume_filename(reference, content_type)
         _write_resume_cache(numeric_id, content, content_type, filename)
-        return _pdf_resume_preview(numeric_id, content, content_type, filename)
+        return content, content_type, filename
     raise KeyError(application_id)
 
 
+async def resume_preview_pages_for_application(
+    application_id: str, settings: Settings | None = None
+) -> dict[str, Any]:
+    content, _, filename = await resume_file_for_application(application_id, settings)
+    pages = _render_pdf_preview_pages(_numeric_application_id(application_id), content)
+    return {"pageCount": len(pages), "filename": filename}
+
+
+async def resume_preview_page_for_application(
+    application_id: str, page_number: int, settings: Settings | None = None
+) -> tuple[bytes, str]:
+    if page_number < 1:
+        raise KeyError(application_id)
+    content, _, _ = await resume_file_for_application(application_id, settings)
+    pages = _render_pdf_preview_pages(_numeric_application_id(application_id), content)
+    if page_number > len(pages):
+        raise KeyError(application_id)
+    return pages[page_number - 1].read_bytes(), "image/png"
+
+
 def score_candidate(candidate: CandidateApplication, job: BambooHRJob) -> CandidateApplication:
-    resume = candidate.resume_text.casefold()
+    scoring_text = _candidate_scoring_text(candidate)
+    resume = scoring_text.casefold()
     matched: list[str] = []
     matched_requirements: list[tuple[JobRequirement, str]] = []
     missing: list[str] = []
@@ -445,11 +483,11 @@ def score_candidate(candidate: CandidateApplication, job: BambooHRJob) -> Candid
     evidence_label = _comparison_evidence_label(candidate)
 
     for requirement in job.requirements:
-        match_strength = _requirement_match_strength(requirement, candidate.resume_text)
+        match_strength = _requirement_match_strength(requirement, scoring_text)
         hit = match_strength >= 1
         partial = match_strength > 0 and not hit
         if hit:
-            excerpt = _evidence_excerpt(candidate.resume_text, _meaningful_keywords(requirement.keywords))
+            excerpt = _evidence_excerpt(scoring_text, _meaningful_keywords(requirement.keywords))
             if requirement.importance == "required":
                 required_hits += 1
             else:
@@ -469,7 +507,7 @@ def score_candidate(candidate: CandidateApplication, job: BambooHRJob) -> Candid
                 )
             )
         elif partial:
-            excerpt = _evidence_excerpt(candidate.resume_text, _meaningful_keywords(requirement.keywords))
+            excerpt = _evidence_excerpt(scoring_text, _meaningful_keywords(requirement.keywords))
             missing.append(requirement.label)
             requirement_assessments.append(
                 RequirementAssessment(
@@ -503,9 +541,9 @@ def score_candidate(candidate: CandidateApplication, job: BambooHRJob) -> Candid
     required_score = required_hits / max(1, required_total)
     preferred_score = preferred_hits / preferred_total if preferred_total else 1
     skills_score = round((required_score * 0.85 + preferred_score * 0.15) * 100)
-    experience_score = _experience_score(candidate.resume_text, job.description)
-    role_score = _role_alignment_score(job, candidate.resume_text, requirement_assessments)
-    education_score = _education_score(candidate.resume_text, job.description)
+    experience_score = _experience_score(scoring_text, job.description)
+    role_score = _role_alignment_score(job, scoring_text, requirement_assessments)
+    education_score = _education_score(scoring_text, job.description)
     overall = round(
         skills_score * 0.45
         + experience_score * 0.30
@@ -547,6 +585,100 @@ def _rank_candidates(candidates: list[CandidateApplication]) -> list[CandidateAp
             candidate.applied_at,
         ),
         reverse=True,
+    )
+
+
+def _profile_draft_scoring_text(draft: ProfileDraft) -> str:
+    parts: list[str] = []
+    contact = draft.contact_info
+    if contact.full_name:
+        parts.append(contact.full_name)
+    if draft.summary:
+        parts.append(f"Summary: {draft.summary}")
+    for item in draft.work_experience:
+        heading = " ".join(
+            value
+            for value in (item.title, item.company, item.start_date, item.end_date)
+            if value
+        )
+        if heading:
+            parts.append(f"Experience: {heading}")
+        parts.extend(item.highlights)
+    for item in draft.projects:
+        project = " ".join(
+            value
+            for value in (item.name, item.role, item.description, " ".join(item.technologies))
+            if value
+        )
+        if project:
+            parts.append(f"Project: {project}")
+    for item in draft.education:
+        education = " ".join(
+            value
+            for value in (
+                item.institution,
+                item.degree,
+                item.field_of_study,
+                item.start_date,
+                item.end_date,
+                item.description,
+            )
+            if value
+        )
+        if education:
+            parts.append(f"Education: {education}")
+    if draft.skills:
+        parts.append(f"Skills: {', '.join(draft.skills)}")
+    for section in draft.additional_sections:
+        if section.items:
+            parts.append(f"{section.title}: {'; '.join(section.items)}")
+    return _strip_markup(" ".join(parts))
+
+
+def _candidate_scoring_text(candidate: CandidateApplication) -> str:
+    parsed = candidate.resume_parsed_draft
+    if isinstance(parsed, dict):
+        try:
+            structured = _profile_draft_scoring_text(ProfileDraft.model_validate(parsed))
+        except Exception:
+            structured = ""
+        if structured:
+            return structured
+    return candidate.resume_text
+
+
+async def _agent_parsed_comparison_text(
+    comparison_text: CandidateComparisonText,
+) -> CandidateComparisonText:
+    if comparison_text.status != "parsed" or not comparison_text.text.strip():
+        return comparison_text
+    try:
+        draft = await parse_resume_with_agent(comparison_text.text)
+    except Exception as exc:
+        return CandidateComparisonText(
+            text=comparison_text.text,
+            source=comparison_text.source,
+            status=comparison_text.status,
+            note=(
+                f"{comparison_text.note} Agent parser unavailable; "
+                f"using extracted resume text for scoring ({exc.__class__.__name__})."
+            )[:500],
+            raw_text=comparison_text.raw_text or comparison_text.text,
+            parsed_draft=comparison_text.parsed_draft,
+        )
+    structured_text = _profile_draft_scoring_text(draft)
+    if not structured_text:
+        return comparison_text
+    return CandidateComparisonText(
+        text=structured_text,
+        source=comparison_text.source,
+        status=comparison_text.status,
+        note=(
+            "Resume attachment was parsed by the profile agent and converted into "
+            "structured scoring text."
+        ),
+        raw_text=comparison_text.raw_text or comparison_text.text,
+        parsed_draft=draft.model_dump(mode="json", by_alias=True),
     )
 
 
@@ -608,6 +740,10 @@ def _resume_preview_cache_paths(application_id: int) -> tuple[Path, Path]:
     )
 
 
+def _resume_page_cache_dir(application_id: int) -> Path:
+    return RESUME_CACHE_DIR / f"{application_id}.pages"
+
+
 def _read_resume_cache(application_id: int) -> tuple[bytes, str, str] | None:
     file_path, meta_path = _resume_cache_paths(application_id)
     if not file_path.exists() or not meta_path.exists():
@@ -652,7 +788,16 @@ def _pdf_resume_preview(
     if preview_path.exists() and meta_path.exists():
         try:
             metadata = json.loads(meta_path.read_text())
-            if metadata.get("previewEngine") in {"libreoffice", "raw-pdf"}:
+            preview_engine = metadata.get("previewEngine")
+            stale_text_preview = (
+                preview_engine == "text"
+                and _is_office_document(content, content_type, filename)
+                and _has_office_pdf_converter()
+            )
+            if (
+                preview_engine in {"libreoffice", "raw-pdf", "text"}
+                and not stale_text_preview
+            ):
                 return (
                     preview_path.read_bytes(),
                     "application/pdf",
@@ -661,10 +806,9 @@ def _pdf_resume_preview(
         except (OSError, json.JSONDecodeError):
             pass
 
-    converted_pdf = _office_document_to_pdf_preview(content, filename)
-    if converted_pdf:
-        preview_pdf = converted_pdf
-        preview_engine = "libreoffice"
+    converted = _office_document_to_pdf_preview(content, filename)
+    if converted:
+        preview_pdf, preview_engine = converted
     else:
         text = _resume_text_from_bytes(content, content_type)
         if not text:
@@ -692,8 +836,92 @@ def _pdf_resume_preview(
     return preview_pdf, "application/pdf", preview_filename
 
 
-def _office_document_to_pdf_preview(content: bytes, filename: str) -> bytes | None:
-    converter = shutil.which("libreoffice") or shutil.which("soffice") or shutil.which("lowriter")
+def _render_pdf_preview_pages(application_id: int, pdf: bytes) -> list[Path]:
+    if not pdf.startswith(b"%PDF"):
+        raise RuntimeError("Resume preview is not a PDF.")
+
+    renderer = shutil.which("pdftoppm")
+    if not renderer:
+        raise RuntimeError("PDF page renderer is unavailable. Install poppler-utils.")
+
+    digest = hashlib.sha256(pdf).hexdigest()
+    page_dir = _resume_page_cache_dir(application_id)
+    meta_path = page_dir / "pages.json"
+
+    try:
+        metadata = json.loads(meta_path.read_text())
+        page_count = int(metadata.get("pageCount") or 0)
+        cached_pages = [page_dir / f"page-{index}.png" for index in range(1, page_count + 1)]
+        if metadata.get("sha256") == digest and cached_pages and all(path.exists() for path in cached_pages):
+            return cached_pages
+    except (OSError, ValueError, json.JSONDecodeError):
+        pass
+
+    try:
+        page_count = len(PdfReader(BytesIO(pdf)).pages)
+    except Exception as exc:
+        raise RuntimeError("Could not inspect resume PDF pages.") from exc
+    if page_count < 1:
+        raise RuntimeError("Resume PDF has no pages.")
+    if page_count > 20:
+        raise RuntimeError("Resume PDF has too many pages to preview.")
+
+    page_dir.mkdir(parents=True, exist_ok=True)
+    for old_page in page_dir.glob("page-*.png"):
+        old_page.unlink(missing_ok=True)
+
+    with TemporaryDirectory(prefix="outposthr-resume-pages-") as directory:
+        root = Path(directory)
+        pdf_path = root / "resume.pdf"
+        prefix = root / "page"
+        pdf_path.write_bytes(pdf)
+        completed = subprocess.run(
+            [
+                renderer,
+                "-png",
+                "-r",
+                "160",
+                "-f",
+                "1",
+                "-l",
+                str(page_count),
+                str(pdf_path),
+                str(prefix),
+            ],
+            capture_output=True,
+            check=False,
+            timeout=45,
+        )
+        if completed.returncode != 0:
+            raise RuntimeError("Could not render resume PDF pages.")
+        rendered_pages = sorted(root.glob("page-*.png"))
+        if len(rendered_pages) != page_count:
+            raise RuntimeError("Resume PDF page render was incomplete.")
+        cached_pages: list[Path] = []
+        for index, source in enumerate(rendered_pages, start=1):
+            target = page_dir / f"page-{index}.png"
+            target.write_bytes(source.read_bytes())
+            cached_pages.append(target)
+
+    meta_path.write_text(
+        json.dumps(
+            {
+                "sha256": digest,
+                "pageCount": page_count,
+                "cachedAt": datetime.now(timezone.utc).isoformat(),
+            },
+            indent=2,
+        )
+    )
+    return cached_pages
+
+
+def _office_document_to_pdf_preview(content: bytes, filename: str) -> tuple[bytes, str] | None:
+    converted = _office_document_to_pdf_with_pandoc(content, filename)
+    if converted:
+        return converted
+
+    converter = _find_office_converter()
     if not converter:
         return None
 
@@ -715,6 +943,10 @@ def _office_document_to_pdf_preview(content: bytes, filename: str) -> bytes | No
                 [
                     converter,
                     "--headless",
+                    "--nologo",
+                    "--nofirststartwizard",
+                    "--nodefault",
+                    "--nolockcheck",
                     f"-env:UserInstallation=file://{profile}",
                     "--convert-to",
                     "pdf",
@@ -730,6 +962,7 @@ def _office_document_to_pdf_preview(content: bytes, filename: str) -> bytes | No
                     "XDG_CONFIG_HOME": str(profile / "config"),
                     "XDG_CACHE_HOME": str(profile / "cache"),
                     "XDG_RUNTIME_DIR": str(runtime),
+                    "SAL_USE_VCLPLUGIN": "svp",
                 },
                 timeout=20,
             )
@@ -738,9 +971,122 @@ def _office_document_to_pdf_preview(content: bytes, filename: str) -> bytes | No
                 return None
             pdf = output_path.read_bytes()
             if pdf.startswith(b"%PDF"):
-                return pdf
+                return pdf, "libreoffice"
     except Exception:
         return None
+    return None
+
+
+def _office_document_to_pdf_with_pandoc(content: bytes, filename: str) -> tuple[bytes, str] | None:
+    converter = shutil.which("pandoc")
+    if not converter:
+        return None
+
+    suffix = Path(filename).suffix.lower()
+    if suffix not in {".docx", ".odt", ".rtf"}:
+        suffix = ".docx" if content.startswith(b"PK") else suffix
+    if suffix not in {".docx", ".odt", ".rtf"}:
+        return None
+
+    try:
+        with TemporaryDirectory(prefix="outposthr-resume-pandoc-") as directory:
+            root = Path(directory)
+            source_path = root / f"resume{suffix}"
+            html_path = root / "resume.html"
+            source_path.write_bytes(content)
+            completed = subprocess.run(
+                [
+                    converter,
+                    str(source_path),
+                    "--standalone",
+                    "--to",
+                    "html",
+                    "--output",
+                    str(html_path),
+                ],
+                capture_output=True,
+                check=False,
+                timeout=20,
+            )
+            if completed.returncode != 0 or not html_path.exists():
+                return None
+            with redirect_stderr(StringIO()):
+                from weasyprint import HTML
+
+                pdf = HTML(filename=str(html_path)).write_pdf()
+            if pdf.startswith(b"%PDF"):
+                return pdf, "pandoc-html"
+    except Exception:
+        pass
+
+    try:
+        with TemporaryDirectory(prefix="outposthr-resume-pandoc-text-") as directory:
+            root = Path(directory)
+            source_path = root / f"resume{suffix}"
+            text_path = root / "resume.txt"
+            source_path.write_bytes(content)
+            completed = subprocess.run(
+                [
+                    converter,
+                    str(source_path),
+                    "--to",
+                    "plain",
+                    "--wrap",
+                    "preserve",
+                    "--output",
+                    str(text_path),
+                ],
+                capture_output=True,
+                check=False,
+                timeout=20,
+            )
+            if completed.returncode != 0 or not text_path.exists():
+                return None
+            text = text_path.read_text(encoding="utf-8", errors="replace").strip()
+            if text:
+                return _text_to_pdf_preview(text, filename), "pandoc-text"
+    except Exception:
+        return None
+    return None
+
+
+def _has_office_pdf_converter() -> bool:
+    return bool(shutil.which("pandoc") or _find_office_converter())
+
+
+def _is_office_document(content: bytes, content_type: str, filename: str) -> bool:
+    suffix = Path(filename).suffix.lower()
+    normalized_type = content_type.partition(";")[0].strip().casefold()
+    return (
+        suffix in {".doc", ".docx", ".odt", ".rtf"}
+        or normalized_type
+        in {
+            "application/msword",
+            "application/rtf",
+            "application/vnd.oasis.opendocument.text",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        }
+        or content.startswith(b"PK")
+    )
+
+
+def _find_office_converter() -> str | None:
+    for executable in ("libreoffice", "soffice", "lowriter"):
+        converter = shutil.which(executable)
+        if converter:
+            return converter
+
+    candidates = [
+        "/opt/homebrew/bin/libreoffice",
+        "/usr/local/bin/libreoffice",
+        r"C:\Program Files\LibreOffice\program\soffice.exe",
+        r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
+        r"C:\Program Files\OpenOffice 4\program\soffice.exe",
+        r"C:\Program Files (x86)\OpenOffice 4\program\soffice.exe",
+    ]
+    for candidate in candidates:
+        if Path(candidate).is_file():
+            return candidate
     return None
 
 
@@ -1368,6 +1714,21 @@ def _docx_text(content: bytes) -> str:
         root = ElementTree.fromstring(document_xml)
     except ElementTree.ParseError:
         return ""
+    paragraphs: list[str] = []
+    for paragraph in root.iter():
+        if not paragraph.tag.endswith("}p"):
+            continue
+        chunks = [
+            node.text
+            for node in paragraph.iter()
+            if node.tag.endswith("}t") and node.text
+        ]
+        text = _strip_markup(" ".join(chunks))
+        if text:
+            paragraphs.append(text)
+    if paragraphs:
+        return "\n\n".join(paragraphs)
+
     chunks = [
         node.text
         for node in root.iter()
@@ -1517,6 +1878,7 @@ def _candidate_from_bamboohr(
         resume_text_source=comparison_text.source,
         resume_parse_status=comparison_text.status,
         resume_parse_note=comparison_text.note,
+        resume_parsed_draft=comparison_text.parsed_draft,
         signals=[
             CandidateSignal(source="status", label="BambooHR status", value=current_status),
             CandidateSignal(source="comment", label="Comment count", value=f"{comment_count} comments"),

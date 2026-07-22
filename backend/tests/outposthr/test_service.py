@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from io import BytesIO
+import shutil
 import unittest
+from unittest.mock import patch
 import zipfile
 
 from fastapi.testclient import TestClient
@@ -13,9 +15,12 @@ from app.outposthr.service import (
     BambooHRClient,
     _candidate_from_bamboohr,
     _ensure_list,
+    _find_office_converter,
     _job_from_bamboohr,
+    _render_pdf_preview_pages,
     _resume_download_references,
     _resume_text_from_bytes,
+    _text_to_pdf_preview,
     score_candidate,
 )
 
@@ -192,7 +197,27 @@ class OutpostHRServiceTests(unittest.TestCase):
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         )
 
-        self.assertEqual(text, "Built FastAPI services Owned PostgreSQL reliability")
+        self.assertEqual(text, "Built FastAPI services\n\nOwned PostgreSQL reliability")
+
+    def test_office_converter_lookup_uses_cli_converter(self) -> None:
+        with patch(
+            "app.outposthr.service.shutil.which",
+            side_effect=lambda executable: "/usr/bin/libreoffice"
+            if executable == "libreoffice"
+            else None,
+        ):
+            self.assertEqual(_find_office_converter(), "/usr/bin/libreoffice")
+
+    def test_resume_pdf_preview_pages_render_to_png(self) -> None:
+        if not shutil.which("pdftoppm"):
+            self.skipTest("pdftoppm is not installed")
+
+        pdf = _text_to_pdf_preview("Built Python APIs with PostgreSQL.", "resume.txt")
+
+        pages = _render_pdf_preview_pages(999999, pdf)
+
+        self.assertEqual(len(pages), 1)
+        self.assertTrue(pages[0].read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
 
 
 class OutpostHRResumeHookTests(unittest.IsolatedAsyncioTestCase):

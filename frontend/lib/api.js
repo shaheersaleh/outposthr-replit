@@ -1,5 +1,9 @@
 const API_URL = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:4000").replace(/\/$/, "");
 
+function apiUrl(path) {
+  return `${API_URL}${path}`;
+}
+
 export class ApiError extends Error {
   constructor(message, status, code) {
     super(message);
@@ -15,16 +19,17 @@ async function request(path, options = {}) {
   const timeout = timeoutController
     ? setTimeout(() => timeoutController.abort(), timeoutMs)
     : null;
+  const hasFormBody = typeof FormData !== "undefined" && fetchOptions.body instanceof FormData;
 
   try {
-    const response = await fetch(`${API_URL}${path}`, {
+    const response = await fetch(apiUrl(path), {
       ...fetchOptions,
       credentials: "include",
       cache: "no-store",
       signal: timeoutController?.signal || fetchOptions.signal,
       headers: {
         Accept: "application/json",
-        ...(fetchOptions.body ? { "Content-Type": "application/json" } : {}),
+        ...(fetchOptions.body && !hasFormBody ? { "Content-Type": "application/json" } : {}),
         ...fetchOptions.headers,
       },
     });
@@ -57,7 +62,7 @@ async function request(path, options = {}) {
 }
 
 async function requestBlob(path, options = {}) {
-  const response = await fetch(`${API_URL}${path}`, {
+  const response = await fetch(apiUrl(path), {
     ...options,
     credentials: "include",
     headers: {
@@ -78,7 +83,21 @@ async function requestBlob(path, options = {}) {
   return {
     blob: await response.blob(),
     contentType: response.headers.get("content-type") || "application/octet-stream",
+    filename: filenameFromContentDisposition(response.headers.get("content-disposition")),
   };
+}
+
+function filenameFromContentDisposition(value) {
+  if (!value) return "";
+  const encoded = value.match(/filename\*=UTF-8''([^;]+)/i)?.[1];
+  if (encoded) {
+    try {
+      return decodeURIComponent(encoded);
+    } catch {
+      return encoded;
+    }
+  }
+  return value.match(/filename="([^"]+)"/i)?.[1] || value.match(/filename=([^;]+)/i)?.[1] || "";
 }
 
 function body(value) {
@@ -96,6 +115,15 @@ export const outpostHrApi = {
     }),
   resume: (applicationId) =>
     requestBlob(`/api/v1/outposthr/applications/${encodeURIComponent(applicationId)}/resume`),
+  resumePages: (applicationId) =>
+    request(`/api/v1/outposthr/applications/${encodeURIComponent(applicationId)}/resume/pages`),
+  resumePage: (applicationId, pageNumber) =>
+    requestBlob(
+      `/api/v1/outposthr/applications/${encodeURIComponent(applicationId)}/resume/pages/${encodeURIComponent(pageNumber)}`,
+      { headers: { Accept: "image/png,*/*" } },
+    ),
+  resumeDownload: (applicationId) =>
+    requestBlob(`/api/v1/outposthr/applications/${encodeURIComponent(applicationId)}/resume/download`),
   draftWriteback: (draft) =>
     request("/api/v1/outposthr/writebacks/drafts", {
       method: "POST",

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import Field, model_validator
 
@@ -117,6 +117,7 @@ class CandidateApplication(ApiModel):
         default="No parsed resume text is available for this application.",
         max_length=500,
     )
+    resume_parsed_draft: dict[str, Any] | None = None
     resume_text_length: int = Field(default=0, ge=0)
     signals: list[CandidateSignal]
     analysis: CandidateAnalysis | None = None
