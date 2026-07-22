@@ -6,7 +6,7 @@ from fastapi.responses import Response
 from urllib.parse import quote
 
 from ..config import Settings, get_settings
-from .schemas import DraftWritebackRequest
+from .schemas import DraftWritebackRequest, ScoreWeights
 from .service import (
     candidates_for_job_for_settings,
     draft_writeback,
@@ -41,6 +41,38 @@ def _pdf_filename(filename: str) -> str:
     return f"{stem or safe_filename.rstrip('.')}.pdf"
 
 
+def _bamboohr_status_error(exc: httpx.HTTPStatusError, action: str) -> HTTPException:
+    response_status = exc.response.status_code
+    if response_status == status.HTTP_401_UNAUTHORIZED:
+        return HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={
+                "code": "bamboohr_unauthorized",
+                "message": (
+                    f"BambooHR rejected the configured API key while {action}. "
+                    "Create a new BambooHR API key from a user who can access Hiring/ATS, "
+                    "put it in BAMBOOHR_API_KEY, keep BAMBOOHR_COMPANY_DOMAIN=ceoultras, "
+                    "then restart the backend."
+                ),
+            },
+        )
+    if response_status == status.HTTP_403_FORBIDDEN:
+        return HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "bamboohr_forbidden",
+                "message": (
+                    f"BambooHR accepted the credentials but denied access while {action}. "
+                    "The BambooHR user behind the API key needs Hiring/ATS permissions."
+                ),
+            },
+        )
+    return HTTPException(
+        status_code=status.HTTP_502_BAD_GATEWAY,
+        detail=f"BambooHR returned HTTP {response_status} while {action}.",
+    )
+
+
 @router.get("/workspace")
 async def get_workspace(settings: Settings = Depends(get_settings)):
     try:
@@ -48,10 +80,7 @@ async def get_workspace(settings: Settings = Depends(get_settings)):
     except RuntimeError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except httpx.HTTPStatusError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"BambooHR returned HTTP {exc.response.status_code}. Check credentials, company domain, and ATS permissions.",
-        ) from exc
+        raise _bamboohr_status_error(exc, "loading the hiring workspace") from exc
     except httpx.HTTPError as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
@@ -66,10 +95,7 @@ async def get_jobs(settings: Settings = Depends(get_settings)):
     except RuntimeError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except httpx.HTTPStatusError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"BambooHR returned HTTP {exc.response.status_code}. Check credentials, company domain, and ATS permissions.",
-        ) from exc
+        raise _bamboohr_status_error(exc, "loading BambooHR jobs") from exc
     except httpx.HTTPError as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
@@ -86,10 +112,7 @@ async def get_candidates(job_id: str, settings: Settings = Depends(get_settings)
     except RuntimeError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except httpx.HTTPStatusError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"BambooHR returned HTTP {exc.response.status_code}. Check credentials, company domain, and ATS permissions.",
-        ) from exc
+        raise _bamboohr_status_error(exc, "loading BambooHR applications") from exc
     except httpx.HTTPError as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
@@ -99,18 +122,25 @@ async def get_candidates(job_id: str, settings: Settings = Depends(get_settings)
 
 
 @router.post("/jobs/{job_id}/score")
-async def score_candidates(job_id: str, settings: Settings = Depends(get_settings)):
+async def score_candidates(
+    job_id: str,
+    weights: ScoreWeights | None = None,
+    settings: Settings = Depends(get_settings),
+):
     try:
-        return {"data": await score_job_for_settings(job_id, settings)}
+        return {
+            "data": await score_job_for_settings(
+                job_id,
+                settings,
+                scoring_weights=weights.model_dump() if weights else None,
+            )
+        }
     except KeyError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found") from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except httpx.HTTPStatusError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"BambooHR returned HTTP {exc.response.status_code}. Check credentials, company domain, and ATS permissions.",
-        ) from exc
+        raise _bamboohr_status_error(exc, "ranking BambooHR applications") from exc
     except httpx.HTTPError as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
@@ -123,7 +153,7 @@ async def get_application_resume(
     application_id: str, settings: Settings = Depends(get_settings)
 ):
     try:
-        content, _, filename = await resume_file_for_application(
+        content, content_type, filename = await resume_file_for_application(
             application_id, settings
         )
     except KeyError as exc:
@@ -134,10 +164,7 @@ async def get_application_resume(
     except RuntimeError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except httpx.HTTPStatusError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"BambooHR returned HTTP {exc.response.status_code} while fetching the resume.",
-        ) from exc
+        raise _bamboohr_status_error(exc, "fetching the resume") from exc
     except httpx.HTTPError as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
@@ -167,10 +194,7 @@ async def download_application_resume(
     except RuntimeError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except httpx.HTTPStatusError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"BambooHR returned HTTP {exc.response.status_code} while fetching the resume.",
-        ) from exc
+        raise _bamboohr_status_error(exc, "fetching the resume download") from exc
     except httpx.HTTPError as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
@@ -200,10 +224,7 @@ async def get_application_resume_pages(
     except RuntimeError as exc:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
     except httpx.HTTPStatusError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"BambooHR returned HTTP {exc.response.status_code} while fetching the resume.",
-        ) from exc
+        raise _bamboohr_status_error(exc, "rendering resume preview pages") from exc
     except httpx.HTTPError as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
@@ -227,10 +248,7 @@ async def get_application_resume_page(
     except RuntimeError as exc:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
     except httpx.HTTPStatusError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"BambooHR returned HTTP {exc.response.status_code} while fetching the resume.",
-        ) from exc
+        raise _bamboohr_status_error(exc, "rendering a resume preview page") from exc
     except httpx.HTTPError as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,

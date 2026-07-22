@@ -137,6 +137,14 @@ class ScoreRun(ApiModel):
     model: str = "deterministic-mvp"
 
 
+class ScoreWeights(ApiModel):
+    resume: int = Field(default=35, ge=0, le=100)
+    required: int = Field(default=30, ge=0, le=100)
+    preferred: int = Field(default=15, ge=0, le=100)
+    rating: int = Field(default=10, ge=0, le=100)
+    signals: int = Field(default=10, ge=0, le=100)
+
+
 class ScoreCandidatesResponse(ApiModel):
     score_run: ScoreRun
     job: BambooHRJob

@@ -9,7 +9,8 @@
     "dev:frontend": "npm --prefix frontend run dev",
     "dev:backend": "node scripts/dev-backend.mjs",
     "build": "npm --prefix frontend run build && npm run check:python",
-    "check": "npm --prefix frontend run check && npm run check:python",
+    "check": "npm --prefix frontend run check && npm run check:python && npm run check:extension",
+    "check:extension": "node --check extension/background.js && node --check extension/content.js",
     "check:python": "python3 -m compileall -q backend/app db/outpost_db",
     "db:migrate": "cd db && ../backend/.venv/bin/python -m outpost_db.migrate",
     "db:status": "cd db && ../backend/.venv/bin/python -m outpost_db.status"

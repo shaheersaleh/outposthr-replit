@@ -316,10 +316,12 @@ def job_for_candidate(candidate: CandidateApplication) -> BambooHRJob:
     return next(job for job in DEMO_JOBS if job.id == candidate.job_id)
 
 
-def candidates_for_job(job_id: str) -> list[CandidateApplication]:
+def candidates_for_job(
+    job_id: str, scoring_weights: dict[str, int] | None = None
+) -> list[CandidateApplication]:
     job = get_job(job_id)
     candidates = [
-        score_candidate(candidate, job)
+        score_candidate(candidate, job, scoring_weights=scoring_weights)
         for candidate in DEMO_CANDIDATES
         if candidate.job_id == job_id
     ]
@@ -327,7 +329,11 @@ def candidates_for_job(job_id: str) -> list[CandidateApplication]:
 
 
 async def candidates_for_job_for_settings(
-    job_id: str, settings: Settings | None = None, *, force_refresh: bool = False
+    job_id: str,
+    settings: Settings | None = None,
+    *,
+    force_refresh: bool = False,
+    scoring_weights: dict[str, int] | None = None,
 ) -> tuple[BambooHRJob, list[CandidateApplication]]:
     if settings and settings.outposthr_integration_mode == "bamboohr":
         jobs = await bamboohr_jobs(settings)
@@ -336,15 +342,24 @@ async def candidates_for_job_for_settings(
             raise KeyError(job_id)
         cached = [candidate for candidate in _read_candidate_cache() if candidate.job_id == job_id]
         if cached and not force_refresh:
+            if scoring_weights:
+                cached = [
+                    score_candidate(candidate, job, scoring_weights=scoring_weights)
+                    for candidate in cached
+                ]
             return job, _rank_candidates(cached)
-        return job, await bamboohr_candidates_for_job(settings, job)
+        return job, await bamboohr_candidates_for_job(
+            settings, job, scoring_weights=scoring_weights
+        )
 
     job = get_job(job_id)
-    return job, candidates_for_job(job_id)
+    return job, candidates_for_job(job_id, scoring_weights=scoring_weights)
 
 
 async def bamboohr_candidates_for_job(
-    settings: Settings, job: BambooHRJob
+    settings: Settings,
+    job: BambooHRJob,
+    scoring_weights: dict[str, int] | None = None,
 ) -> list[CandidateApplication]:
     client = BambooHRClient(settings)
     apps_payload = await client.get(
@@ -373,7 +388,14 @@ async def bamboohr_candidates_for_job(
             applicant=applicant,
             comparison_text=comparison_text,
         )
-        applications.append(await score_candidate_for_settings(candidate, job, settings))
+        applications.append(
+            await score_candidate_for_settings(
+                candidate,
+                job,
+                settings,
+                scoring_weights=scoring_weights,
+            )
+        )
     ranked = _rank_candidates(applications)
     _write_job_candidate_cache(job.id, ranked)
     return ranked
@@ -386,9 +408,9 @@ def get_job(job_id: str) -> BambooHRJob:
     raise KeyError(job_id)
 
 
-def score_job(job_id: str):
+def score_job(job_id: str, scoring_weights: dict[str, int] | None = None):
     job = get_job(job_id)
-    candidates = candidates_for_job(job_id)
+    candidates = candidates_for_job(job_id, scoring_weights=scoring_weights)
     return {
         "scoreRun": ScoreRun(
             id=f"run-{uuid4().hex[:12]}",
@@ -400,10 +422,18 @@ def score_job(job_id: str):
     }
 
 
-async def score_job_for_settings(job_id: str, settings: Settings | None = None):
+async def score_job_for_settings(
+    job_id: str,
+    settings: Settings | None = None,
+    *,
+    scoring_weights: dict[str, int] | None = None,
+):
     if settings and settings.outposthr_integration_mode == "bamboohr":
         job, candidates = await candidates_for_job_for_settings(
-            job_id, settings, force_refresh=True
+            job_id,
+            settings,
+            force_refresh=True,
+            scoring_weights=scoring_weights,
         )
         return {
             "scoreRun": ScoreRun(
@@ -415,7 +445,7 @@ async def score_job_for_settings(job_id: str, settings: Settings | None = None):
             "job": job,
             "candidates": candidates,
         }
-    return score_job(job_id)
+    return score_job(job_id, scoring_weights=scoring_weights)
 
 
 async def resume_file_for_application(
@@ -471,7 +501,12 @@ async def resume_preview_page_for_application(
     return pages[page_number - 1].read_bytes(), "image/png"
 
 
-def score_candidate(candidate: CandidateApplication, job: BambooHRJob) -> CandidateApplication:
+def score_candidate(
+    candidate: CandidateApplication,
+    job: BambooHRJob,
+    *,
+    scoring_weights: dict[str, int] | None = None,
+) -> CandidateApplication:
     scoring_text = _candidate_scoring_text(candidate)
     resume = scoring_text.casefold()
     has_comparison_text = bool(scoring_text.strip())
@@ -550,12 +585,22 @@ def score_candidate(candidate: CandidateApplication, job: BambooHRJob) -> Candid
     experience_score = _experience_score(scoring_text, job.description)
     role_score = _role_alignment_score(job, scoring_text, requirement_assessments)
     education_score = _education_score(scoring_text, job.description)
-    overall = round(
-        skills_score * 0.45
-        + experience_score * 0.30
-        + role_score * 0.20
-        + education_score * 0.05
-    )
+    if scoring_weights:
+        overall = _weighted_candidate_score(
+            candidate,
+            required_score=round(required_score * 100),
+            preferred_score=round(preferred_score * 100),
+            experience_score=experience_score,
+            role_score=role_score,
+            scoring_weights=scoring_weights,
+        )
+    else:
+        overall = round(
+            skills_score * 0.45
+            + experience_score * 0.30
+            + role_score * 0.20
+            + education_score * 0.05
+        )
     if candidate.resume_parse_status in {"missing", "failed"}:
         overall = min(overall, 42)
     elif candidate.resume_parse_status == "partial" and candidate.resume_text_length < 80:
@@ -589,9 +634,11 @@ async def score_candidate_for_settings(
     candidate: CandidateApplication,
     job: BambooHRJob,
     settings: Settings,
+    *,
+    scoring_weights: dict[str, int] | None = None,
 ) -> CandidateApplication:
     if not settings.gemini_api_key or candidate.resume_parse_status != "parsed":
-        return score_candidate(candidate, job)
+        return score_candidate(candidate, job, scoring_weights=scoring_weights)
     try:
         assessment = await assess_fit(
             _fit_job_snapshot(job),
@@ -599,11 +646,109 @@ async def score_candidate_for_settings(
         )
     except (FitScoringConfigurationError, ValueError) as exc:
         print(f"outposthr_fit_scoring_fallback type={exc.__class__.__name__} detail={str(exc)[:300]}")
-        return score_candidate(candidate, job)
+        return score_candidate(candidate, job, scoring_weights=scoring_weights)
     except Exception as exc:
         print(f"outposthr_fit_scoring_fallback type={exc.__class__.__name__} detail={str(exc)[:300]}")
-        return score_candidate(candidate, job)
-    return _candidate_from_fit_assessment(candidate, job, assessment)
+        return score_candidate(candidate, job, scoring_weights=scoring_weights)
+    scored = _candidate_from_fit_assessment(candidate, job, assessment)
+    if scoring_weights:
+        return _candidate_with_weighted_fit_score(scored, scoring_weights)
+    return scored
+
+
+def _candidate_with_weighted_fit_score(
+    candidate: CandidateApplication,
+    scoring_weights: dict[str, int],
+) -> CandidateApplication:
+    analysis = candidate.analysis
+    if not analysis:
+        return candidate
+    requirements = analysis.requirement_assessments
+    required = [item for item in requirements if item.importance == "required"]
+    preferred = [item for item in requirements if item.importance == "preferred"]
+    skills_score = _dimension_score(analysis.dimension_scores, "Skills")
+    required_score = _matched_requirement_score(required, default=skills_score)
+    preferred_score = _matched_requirement_score(preferred, default=0)
+    overall = _weighted_candidate_score(
+        candidate,
+        required_score=required_score,
+        preferred_score=preferred_score,
+        experience_score=_dimension_score(analysis.dimension_scores, "Experience"),
+        role_score=_dimension_score(analysis.dimension_scores, "Role"),
+        scoring_weights=scoring_weights,
+    )
+    next_analysis = analysis.model_copy(
+        update={
+            "overall_score": overall,
+            "band": _band(overall),
+            "signal_summary": _fit_summary(candidate, overall, requirements),
+            "suggested_next_action": _next_action(overall, requirements),
+        }
+    )
+    return candidate.model_copy(update={"analysis": next_analysis})
+
+
+def _dimension_score(dimensions: list[DimensionScore], name: str) -> int:
+    for dimension in dimensions:
+        if dimension.name.casefold() == name.casefold():
+            return dimension.score
+    return 50
+
+
+def _matched_requirement_score(
+    requirements: list[RequirementAssessment],
+    *,
+    default: int,
+) -> int:
+    if not requirements:
+        return default
+    matched = sum(1 for item in requirements if item.status == "matched")
+    return round((matched / len(requirements)) * 100)
+
+
+def _weighted_candidate_score(
+    candidate: CandidateApplication,
+    *,
+    required_score: int,
+    preferred_score: int,
+    experience_score: int,
+    role_score: int,
+    scoring_weights: dict[str, int],
+) -> int:
+    weights = _normalized_scoring_weights(scoring_weights)
+    resume_score = round((experience_score + role_score) / 2)
+    rating_score = round((candidate.rating or 0) * 20) if candidate.rating else 50
+    signals_score = _signal_score(candidate)
+    components = {
+        "resume": resume_score,
+        "required": required_score,
+        "preferred": preferred_score,
+        "rating": rating_score,
+        "signals": signals_score,
+    }
+    total = sum(weights.values()) or 1
+    return round(
+        sum(components[key] * weight for key, weight in weights.items()) / total
+    )
+
+
+def _normalized_scoring_weights(scoring_weights: dict[str, int]) -> dict[str, int]:
+    defaults = {
+        "resume": 35,
+        "required": 30,
+        "preferred": 15,
+        "rating": 10,
+        "signals": 10,
+    }
+    normalized: dict[str, int] = {}
+    for key, default in defaults.items():
+        try:
+            normalized[key] = max(0, min(100, int(scoring_weights.get(key, default))))
+        except (TypeError, ValueError):
+            normalized[key] = default
+    if not sum(normalized.values()):
+        return defaults
+    return normalized
 
 
 def _rank_candidates(candidates: list[CandidateApplication]) -> list[CandidateApplication]:

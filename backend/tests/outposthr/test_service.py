@@ -10,8 +10,10 @@ from unittest.mock import AsyncMock, patch
 import zipfile
 
 from fastapi.testclient import TestClient
+import httpx
 
 from app.main import app
+from app.outposthr.router import _bamboohr_status_error
 from app.outposthr.schemas import BambooHRJob, CandidateApplication, CandidateSignal, JobRequirement
 from app.outposthr.service import (
     BambooHRClient,
@@ -52,6 +54,17 @@ def sample_job() -> BambooHRJob:
 
 
 class OutpostHRServiceTests(unittest.TestCase):
+    def test_bamboohr_unauthorized_maps_to_401_not_bad_gateway(self) -> None:
+        request = httpx.Request("GET", "https://ceoultras.bamboohr.com/api/v1/applicant_tracking/jobs")
+        response = httpx.Response(401, request=request)
+        error = httpx.HTTPStatusError("Unauthorized", request=request, response=response)
+
+        mapped = _bamboohr_status_error(error, "loading BambooHR jobs")
+
+        self.assertEqual(mapped.status_code, 401)
+        self.assertEqual(mapped.detail["code"], "bamboohr_unauthorized")
+        self.assertIn("BAMBOOHR_API_KEY", mapped.detail["message"])
+
     def test_candidate_with_parsed_resume_text_gets_high_confidence(self) -> None:
         candidate = _candidate_from_bamboohr(
             {"id": 1001},
@@ -413,6 +426,39 @@ class OutpostHRServiceTests(unittest.TestCase):
             ["Skills listed: Marketo, Salesforce, SEO"],
         )
         fetch_candidates.assert_not_called()
+
+    def test_custom_score_weights_can_prioritize_bamboohr_rating(self) -> None:
+        candidate = CandidateApplication(
+            id="app-rating",
+            bamboo_application_id=1004,
+            bamboo_candidate_id=504,
+            job_id="bamboohr-job-42",
+            candidate_name="Taylor Reed",
+            email="taylor@example.com",
+            source="BambooHR",
+            status="New",
+            rating=5,
+            applied_at=datetime(2026, 7, 20, tzinfo=timezone.utc),
+            resume_text="General operator with customer support experience.",
+            resume_text_source="bamboohr_attachment",
+            resume_parse_status="parsed",
+            resume_parse_note="Parsed attachment text.",
+            signals=[],
+        )
+
+        scored = score_candidate(
+            candidate,
+            sample_job(),
+            scoring_weights={
+                "resume": 0,
+                "required": 0,
+                "preferred": 0,
+                "rating": 100,
+                "signals": 0,
+            },
+        )
+
+        self.assertEqual(scored.analysis.overall_score, 100)
 
     def test_wrapped_bamboohr_payloads_are_normalized_to_lists(self) -> None:
         self.assertEqual(_ensure_list({"jobs": [{"id": 1}, {"id": 2}]}), [{"id": 1}, {"id": 2}])
