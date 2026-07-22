@@ -6,10 +6,14 @@
     "node": ">=22.13.0"
   },
   "scripts": {
+    "predev": "node ../scripts/ensure-frontend-deps.mjs",
     "dev": "next dev --webpack",
+    "prebuild": "node ../scripts/ensure-frontend-deps.mjs",
     "build": "next build --webpack",
     "start": "next start",
+    "prelint": "node ../scripts/ensure-frontend-deps.mjs",
     "lint": "eslint .",
+    "precheck": "node ../scripts/ensure-frontend-deps.mjs",
     "check": "npm run lint"
   },
   "dependencies": {

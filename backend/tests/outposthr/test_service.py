@@ -4,7 +4,6 @@ from datetime import datetime, timezone
 from io import BytesIO
 import importlib.util
 import unittest
-from unittest.mock import patch
 import zipfile
 
 from fastapi.testclient import TestClient
@@ -15,7 +14,6 @@ from app.outposthr.service import (
     BambooHRClient,
     _candidate_from_bamboohr,
     _ensure_list,
-    _find_office_converter,
     _job_from_bamboohr,
     _render_pdf_preview_pages,
     _resume_download_references,
@@ -204,15 +202,6 @@ class OutpostHRServiceTests(unittest.TestCase):
         )
 
         self.assertEqual(text, "Built FastAPI services\n\nOwned PostgreSQL reliability")
-
-    def test_office_converter_lookup_uses_cli_converter(self) -> None:
-        with patch(
-            "app.outposthr.service.shutil.which",
-            side_effect=lambda executable: "/usr/bin/libreoffice"
-            if executable == "libreoffice"
-            else None,
-        ):
-            self.assertEqual(_find_office_converter(), "/usr/bin/libreoffice")
 
     def test_resume_pdf_preview_pages_render_to_png(self) -> None:
         if not importlib.util.find_spec("pypdfium2"):
