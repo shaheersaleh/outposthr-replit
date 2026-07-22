@@ -1035,8 +1035,9 @@
     }
   }
 
-  function nativeCandidateActionAnchor(row) {
+  function nativeCandidateActionAnchor(row, referenceElement = null) {
     const rowRect = row.getBoundingClientRect();
+    const referenceRect = referenceElement?.getBoundingClientRect?.() || null;
     const controls = [...row.querySelectorAll("button,[role='button']")]
       .filter((control) => {
         if (control.closest(".oph-bamboo-row-actions")) return false;
@@ -1048,6 +1049,7 @@
           rect.width > 0 &&
           rect.width <= 120 &&
           rect.left >= rowRect.left + rowRect.width * 0.72 &&
+          isVerticallyAligned(rect, referenceRect) &&
           (/more|menu|action|options|ellipsis/i.test(label) || cleanText(control.textContent).length <= 4)
         );
       })
@@ -1087,6 +1089,57 @@
         );
       })
       .sort((left, right) => right.getBoundingClientRect().left - left.getBoundingClientRect().left)[0] || null;
+  }
+
+  function nativeCandidateActionNearLink(link) {
+    const linkRect = link.getBoundingClientRect();
+    return [...document.querySelectorAll("button,[role='button']")]
+      .filter((control) => {
+        if (root.contains(control)) return false;
+        if (control.closest(".oph-bamboo-row-actions")) return false;
+        if (control.closest(".oph-bamboo-candidate-detail")) return false;
+        const rect = control.getBoundingClientRect();
+        const label = controlLabel(control);
+        const text = cleanText(control.textContent);
+        return (
+          rect.width > 0 &&
+          rect.width <= 120 &&
+          rect.height > 0 &&
+          rect.height <= 72 &&
+          rect.left >= Math.max(window.innerWidth * 0.68, linkRect.right + 240) &&
+          isVerticallyAligned(rect, linkRect, 64) &&
+          (/more|menu|action|options|ellipsis/i.test(label) || text.length <= 4)
+        );
+      })
+      .sort((left, right) => right.getBoundingClientRect().left - left.getBoundingClientRect().left)[0] || null;
+  }
+
+  function sharedCandidateRowForAction(link, action) {
+    if (!action) return null;
+    const linkRect = link.getBoundingClientRect();
+    let element = link.parentElement;
+    while (element && element !== document.body && !root.contains(element)) {
+      if (element.contains(action)) {
+        const rect = element.getBoundingClientRect();
+        if (
+          rect.width >= 640 &&
+          rect.height >= 48 &&
+          rect.height <= 220 &&
+          isVerticallyAligned(rect, linkRect, Math.max(80, rect.height / 2))
+        ) {
+          return element;
+        }
+      }
+      element = element.parentElement;
+    }
+    return null;
+  }
+
+  function isVerticallyAligned(rect, referenceRect, tolerance = 80) {
+    if (!referenceRect) return true;
+    const center = rect.top + rect.height / 2;
+    const referenceCenter = referenceRect.top + referenceRect.height / 2;
+    return Math.abs(center - referenceCenter) <= tolerance;
   }
 
   function isNativeActionShell(element) {
@@ -1795,6 +1848,10 @@
   function bambooCandidateRowElement(link) {
     const tableRow = link.closest("tr");
     if (tableRow) return tableRow;
+    const action = nativeCandidateActionNearLink(link);
+    const actionRow = sharedCandidateRowForAction(link, action);
+    if (actionRow) return actionRow;
+
     let element = link.parentElement;
     let fallback = link.parentElement;
     let candidateRow = null;
@@ -1807,7 +1864,7 @@
         /\b(New|Reviewed|Schedule Interview|Hired|Applied|Updated)\b/i.test(text)
       ) {
         candidateRow = element;
-        if (nativeCandidateActionAnchor(element) || nativeCandidateActionChild(element)) {
+        if (nativeCandidateActionAnchor(element, link) || nativeCandidateActionChild(element)) {
           return element;
         }
       }
