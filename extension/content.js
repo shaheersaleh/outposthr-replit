@@ -605,7 +605,6 @@
     const analysis = candidate.analysis || {};
     const score = analysis.overallScore || 0;
     const tone = scoreTone(score);
-    const confidence = analysis.confidence ? `${analysis.confidence} confidence` : "confidence pending";
     const dimensions = (analysis.dimensionScores || []).slice(0, 4);
     const questions = (analysis.interviewQuestions || []).slice(0, 4);
     const matchedRequirements = (analysis.requirementAssessments || [])
@@ -624,13 +623,9 @@
               <h3>${escapeHtml(candidate.candidateName)}</h3>
               <p>${escapeHtml(candidate.status || "Applicant")} - ${formatDate(candidate.appliedAt)} - ${escapeHtml(candidate.location || "Location not listed")}</p>
             </div>
+            <b class="oph-score-pill score-${tone}">${score || "--"}</b>
             <button class="oph-candidate-modal-close" data-oph-action="close-candidate" type="button" aria-label="Close candidate details">X</button>
           </header>
-
-          <div class="oph-candidate-score-strip">
-            <b class="oph-score-pill score-${tone}">${score || "--"}</b>
-            <span>${escapeHtml(scoreSummaryLabel(score))} - ${escapeHtml(confidence)}</span>
-          </div>
 
           <div class="oph-candidate-modal-body">
             <section class="oph-candidate-modal-card">
@@ -660,6 +655,9 @@
             <section class="oph-candidate-modal-card">
               <h4>Recommended Next Action</h4>
               <p>${escapeHtml(analysis.suggestedNextAction || "Review the candidate evidence before changing anything in BambooHR.")}</p>
+            </section>
+
+            <section class="oph-candidate-modal-card">
               <h4>Relevant Interview Questions</h4>
               <ul>
                 ${questions.length ? questions.map((question) => `<li>${escapeHtml(question)}</li>`).join("") : "<li>Click Rank to generate interview questions.</li>"}
@@ -671,13 +669,16 @@
               <ul class="oph-modal-requirements">
                 ${matchedRequirements.length ? matchedRequirements.map(renderModalRequirement).join("") : "<li>No direct requirement matches found yet.</li>"}
               </ul>
-              ${missingRequirements.length ? `
+            </section>
+
+            ${missingRequirements.length ? `
+              <section class="oph-candidate-modal-card">
                 <h4>Needs Confirmation</h4>
                 <ul class="oph-modal-requirements is-missing">
                   ${missingRequirements.map(renderModalRequirement).join("")}
                 </ul>
-              ` : ""}
-            </section>
+              </section>
+            ` : ""}
           </div>
 
           <footer class="oph-candidate-modal-footer">
@@ -968,13 +969,6 @@
     return "unscored";
   }
 
-  function scoreSummaryLabel(score = 0) {
-    if (score >= 80) return "strong";
-    if (score >= 50) return "review";
-    if (score > 0) return "low evidence";
-    return "unscored";
-  }
-
   function insertCandidateDetail(row, candidate) {
     removeCandidateDetail(row);
     if (row.tagName === "TR") {
@@ -1012,11 +1006,9 @@
   }
 
   function insertRankCell(row, cell) {
-    const anchor = nativeCandidateActionAnchor(row);
     if (row.tagName === "TR") {
-      const anchorCell = anchor?.closest("td,th") || nativeCandidateActionTableCell(row);
+      const anchorCell = nativeCandidateActionTableCell(row);
       if (anchorCell && anchorCell.parentElement === row) {
-        anchorCell.classList.add("oph-bamboo-native-actions-cell");
         row.insertBefore(cell, anchorCell);
       } else if (row.children.length >= 6) {
         row.insertBefore(cell, row.lastElementChild);
@@ -1026,13 +1018,7 @@
       return;
     }
 
-    const directAnchor = directChildWithin(row, anchor) || nativeCandidateActionChild(row);
-    if (directAnchor) {
-      directAnchor.classList.add("oph-bamboo-native-actions");
-      row.insertBefore(cell, directAnchor);
-    } else {
-      row.appendChild(cell);
-    }
+    row.appendChild(cell);
   }
 
   function nativeCandidateActionAnchor(row, referenceElement = null) {
@@ -1618,6 +1604,7 @@
         dataMode: state.dataMode,
       });
       const existingCell = row.querySelector(".oph-bamboo-row-actions");
+      clearNativeActionHelpers(row);
       if (existingCell?.dataset.ophSignature === signature) {
         rankedRows.push({ row, candidate, rank });
         continue;
@@ -1654,12 +1641,16 @@
     return Boolean(state.rankedPanelJobId && state.rankedPanelJobId === currentSelectedJobId());
   }
 
+  function clearNativeActionHelpers(scope = document) {
+    scope.querySelectorAll?.(".oph-bamboo-native-actions, .oph-bamboo-native-actions-cell").forEach((element) => {
+      element.classList.remove("oph-bamboo-native-actions", "oph-bamboo-native-actions-cell");
+    });
+  }
+
   function clearBambooCandidateAnnotations() {
     document.querySelectorAll(".oph-bamboo-row-actions").forEach((cell) => cell.remove());
     document.querySelectorAll(".oph-bamboo-candidate-detail-row").forEach((detail) => detail.remove());
-    document.querySelectorAll(".oph-bamboo-native-actions, .oph-bamboo-native-actions-cell").forEach((element) => {
-      element.classList.remove("oph-bamboo-native-actions", "oph-bamboo-native-actions-cell");
-    });
+    clearNativeActionHelpers();
     document.querySelectorAll(".oph-bamboo-candidate-row").forEach((row) => {
       row.classList.remove("oph-bamboo-candidate-row");
       delete row.dataset.outposthrCandidateAnnotated;

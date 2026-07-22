@@ -839,30 +839,6 @@
   z-index: 2;
 }
 
-.oph-bamboo-candidate-row:not(tr) > .oph-bamboo-native-actions {
-  display: inline-flex !important;
-  opacity: 1 !important;
-  position: absolute;
-  right: 24px;
-  top: 50%;
-  transform: translateY(-50%);
-  visibility: visible !important;
-  z-index: 4;
-}
-
-.oph-bamboo-native-actions-cell {
-  opacity: 1 !important;
-  position: relative;
-  visibility: visible !important;
-  z-index: 3;
-}
-
-.oph-bamboo-native-actions *,
-.oph-bamboo-native-actions-cell * {
-  opacity: 1 !important;
-  visibility: visible !important;
-}
-
 tr > .oph-bamboo-row-actions {
   display: table-cell;
   text-align: center;
@@ -1316,6 +1292,11 @@ tr.oph-bamboo-candidate-detail-row > td {
   padding: 28px 32px;
 }
 
+.oph-candidate-modal-head > div {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
 .oph-candidate-modal-head h3 {
   color: var(--oph-green-dark);
   font: 800 34px/1.08 Georgia, "Times New Roman", serif;
@@ -1345,26 +1326,17 @@ tr.oph-bamboo-candidate-detail-row > td {
   width: 54px;
 }
 
-.oph-candidate-score-strip {
-  align-items: center;
-  background: #fbfcfb;
-  border-bottom: 1px solid var(--oph-line);
-  display: flex;
-  gap: 16px;
-  padding: 20px 32px;
-}
-
 .oph-score-pill {
   align-items: center;
-  border: 1px solid currentColor;
-  border-radius: 999px;
+  border: 2px solid currentColor;
+  border-radius: 50%;
   display: inline-flex;
-  font-size: 17px;
+  flex: 0 0 auto;
+  font-size: 18px;
   font-weight: 850;
-  height: 42px;
+  height: 64px;
   justify-content: center;
-  min-width: 88px;
-  padding: 0 18px;
+  width: 64px;
 }
 
 .oph-score-pill.score-excellent {
@@ -1388,12 +1360,6 @@ tr.oph-bamboo-candidate-detail-row > td {
   color: #9a9690;
 }
 
-.oph-candidate-score-strip span {
-  color: #475467;
-  font-size: 17px;
-  line-height: 1.4;
-}
-
 .oph-candidate-modal-body {
   background: #fbfcfb;
   display: grid;
@@ -1407,6 +1373,7 @@ tr.oph-bamboo-candidate-detail-row > td {
   background: #fff;
   border: 1px solid #e3e6ea;
   border-radius: 14px;
+  box-shadow: 0 1px 0 rgba(16, 24, 40, .02);
   min-width: 0;
   padding: 22px;
 }
@@ -1417,10 +1384,6 @@ tr.oph-bamboo-candidate-detail-row > td {
   font-weight: 850;
   line-height: 1.2;
   margin: 0 0 16px;
-}
-
-.oph-candidate-modal-card h4:not(:first-child) {
-  margin-top: 24px;
 }
 
 .oph-candidate-modal-card p,
@@ -1587,7 +1550,6 @@ tr.oph-bamboo-candidate-detail-row > td {
   }
 
   .oph-candidate-modal-head,
-  .oph-candidate-score-strip,
   .oph-candidate-modal-footer {
     padding-left: 18px;
     padding-right: 18px;
