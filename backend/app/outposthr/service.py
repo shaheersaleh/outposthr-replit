@@ -22,6 +22,8 @@ from bs4 import BeautifulSoup
 from pypdf import PdfReader
 
 from ..config import Settings
+from ..fit_scoring.agent import FitScoringConfigurationError, assess_fit
+from ..fit_scoring.schemas import FitAssessment, final_score
 from ..onboarding.agent import parse_resume_with_agent
 from ..onboarding.parser import extract_pdf_text_result
 from ..onboarding.schemas import ProfileDraft
@@ -249,7 +251,9 @@ DEMO_CANDIDATES = [
 WRITEBACKS: list[DraftWritebackRecord] = []
 CACHE_DIR = Path(__file__).resolve().parents[2] / ".outposthr-cache"
 CANDIDATE_CACHE_FILE = CACHE_DIR / "ranked-candidates.json"
+CANDIDATE_CACHE_META_FILE = CACHE_DIR / "ranked-candidates.meta.json"
 RESUME_CACHE_DIR = CACHE_DIR / "resumes"
+OUTPOSTHR_SCORING_VERSION = "outposthr-fit-v6"
 
 
 async def workspace(settings: Settings | None = None) -> OutpostHRWorkspace:
@@ -332,7 +336,7 @@ async def candidates_for_job_for_settings(
             raise KeyError(job_id)
         cached = [candidate for candidate in _read_candidate_cache() if candidate.job_id == job_id]
         if cached and not force_refresh:
-            return job, _rank_candidates([score_candidate(candidate, job) for candidate in cached])
+            return job, _rank_candidates(cached)
         return job, await bamboohr_candidates_for_job(settings, job)
 
     job = get_job(job_id)
@@ -362,18 +366,14 @@ async def bamboohr_candidates_for_job(
             ):
                 comparison_text = downloaded_text
         comparison_text = await _agent_parsed_comparison_text(comparison_text)
-        applications.append(
-            score_candidate(
-                _candidate_from_bamboohr(
-                    summary,
-                    detail,
-                    job,
-                    applicant=applicant,
-                    comparison_text=comparison_text,
-                ),
-                job,
-            )
+        candidate = _candidate_from_bamboohr(
+            summary,
+            detail,
+            job,
+            applicant=applicant,
+            comparison_text=comparison_text,
         )
+        applications.append(await score_candidate_for_settings(candidate, job, settings))
     ranked = _rank_candidates(applications)
     _write_job_candidate_cache(job.id, ranked)
     return ranked
@@ -474,6 +474,7 @@ async def resume_preview_page_for_application(
 def score_candidate(candidate: CandidateApplication, job: BambooHRJob) -> CandidateApplication:
     scoring_text = _candidate_scoring_text(candidate)
     resume = scoring_text.casefold()
+    has_comparison_text = bool(scoring_text.strip())
     matched: list[str] = []
     matched_requirements: list[tuple[JobRequirement, str]] = []
     missing: list[str] = []
@@ -539,8 +540,13 @@ def score_candidate(candidate: CandidateApplication, job: BambooHRJob) -> Candid
     required_total = sum(1 for item in job.requirements if item.importance == "required")
     preferred_total = sum(1 for item in job.requirements if item.importance == "preferred")
     required_score = required_hits / max(1, required_total)
-    preferred_score = preferred_hits / preferred_total if preferred_total else 1
-    skills_score = round((required_score * 0.85 + preferred_score * 0.15) * 100)
+    preferred_score = preferred_hits / preferred_total if preferred_total else 0
+    if required_total and preferred_total:
+        skills_score = round((required_score * 0.85 + preferred_score * 0.15) * 100)
+    elif required_total:
+        skills_score = round(required_score * 100)
+    else:
+        skills_score = round(preferred_score * 100)
     experience_score = _experience_score(scoring_text, job.description)
     role_score = _role_alignment_score(job, scoring_text, requirement_assessments)
     education_score = _education_score(scoring_text, job.description)
@@ -554,6 +560,8 @@ def score_candidate(candidate: CandidateApplication, job: BambooHRJob) -> Candid
         overall = min(overall, 42)
     elif candidate.resume_parse_status == "partial" and candidate.resume_text_length < 80:
         overall = min(overall, 65)
+    if not has_comparison_text:
+        overall = min(overall, 20)
 
     analysis = CandidateAnalysis(
         overall_score=overall,
@@ -577,6 +585,27 @@ def score_candidate(candidate: CandidateApplication, job: BambooHRJob) -> Candid
     return candidate.model_copy(update={"analysis": analysis})
 
 
+async def score_candidate_for_settings(
+    candidate: CandidateApplication,
+    job: BambooHRJob,
+    settings: Settings,
+) -> CandidateApplication:
+    if not settings.gemini_api_key or candidate.resume_parse_status != "parsed":
+        return score_candidate(candidate, job)
+    try:
+        assessment = await assess_fit(
+            _fit_job_snapshot(job),
+            _fit_resume_snapshot(candidate),
+        )
+    except (FitScoringConfigurationError, ValueError) as exc:
+        print(f"outposthr_fit_scoring_fallback type={exc.__class__.__name__} detail={str(exc)[:300]}")
+        return score_candidate(candidate, job)
+    except Exception as exc:
+        print(f"outposthr_fit_scoring_fallback type={exc.__class__.__name__} detail={str(exc)[:300]}")
+        return score_candidate(candidate, job)
+    return _candidate_from_fit_assessment(candidate, job, assessment)
+
+
 def _rank_candidates(candidates: list[CandidateApplication]) -> list[CandidateApplication]:
     return sorted(
         candidates,
@@ -588,11 +617,215 @@ def _rank_candidates(candidates: list[CandidateApplication]) -> list[CandidateAp
     )
 
 
+def _fit_job_snapshot(job: BambooHRJob) -> dict[str, Any]:
+    return {
+        "title": _clip_text(job.title, 300),
+        "company": "BambooHR",
+        "description": _clip_text(job.description, 24_000),
+        "requirements": [
+            {
+                "label": requirement.label,
+                "importance": requirement.importance,
+                "sourceText": requirement.label,
+            }
+            for requirement in job.requirements[:40]
+        ],
+    }
+
+
+def _fit_resume_snapshot(candidate: CandidateApplication) -> dict[str, Any]:
+    parsed = candidate.resume_parsed_draft
+    if isinstance(parsed, dict):
+        try:
+            draft = ProfileDraft.model_validate(parsed)
+        except Exception:
+            draft = None
+        if draft:
+            return _profile_draft_snapshot(draft)
+    return {
+        "headline": "",
+        "summary": _clip_text(_redact_candidate_header(candidate.resume_text, candidate), 2_500),
+        "skills": [],
+        "experience": [],
+        "projects": [],
+        "education": [],
+        "additionalSections": [],
+    }
+
+
+def _profile_draft_snapshot(draft: ProfileDraft) -> dict[str, Any]:
+    return {
+        "headline": "",
+        "summary": "",
+        "skills": [_clip_text(skill, 200) for skill in draft.skills[:100]],
+        "experience": [
+            {
+                "title": _clip_text(item.title, 300),
+                "company": _clip_text(item.company, 300),
+                "dates": _clip_text(
+                    " - ".join(value for value in (item.start_date, item.end_date) if value),
+                    200,
+                ),
+                "highlights": [_clip_text(value, 500) for value in item.highlights[:10]],
+            }
+            for item in draft.work_experience[:20]
+        ],
+        "projects": [
+            {
+                "name": _clip_text(item.name, 300),
+                "role": _clip_text(item.role, 300),
+                "description": _clip_text(item.description, 1_500),
+                "technologies": [_clip_text(value, 200) for value in item.technologies[:40]],
+            }
+            for item in draft.projects[:15]
+        ],
+        "education": [
+            {
+                "institution": _clip_text(item.institution, 300),
+                "degree": _clip_text(item.degree, 300),
+                "fieldOfStudy": _clip_text(item.field_of_study, 300),
+                "description": _clip_text(item.description, 750),
+            }
+            for item in draft.education[:10]
+        ],
+        "additionalSections": [
+            {
+                "title": _clip_text(section.title, 300),
+                "items": [_clip_text(item, 500) for item in section.items[:20]],
+            }
+            for section in draft.additional_sections[:10]
+        ],
+    }
+
+
+def _candidate_from_fit_assessment(
+    candidate: CandidateApplication,
+    job: BambooHRJob,
+    assessment: FitAssessment,
+) -> CandidateApplication:
+    requirement_assessments = [
+        _outposthr_requirement_assessment(item, candidate)
+        for item in assessment.requirement_assessments
+    ]
+    matched = [
+        item.name
+        for item in requirement_assessments
+        if item.status == "matched"
+    ]
+    missing = [
+        item.name
+        for item in requirement_assessments
+        if item.status in {"missing", "partial"}
+    ]
+    overall = round(final_score(assessment))
+    analysis = CandidateAnalysis(
+        overall_score=overall,
+        band=_band(overall),
+        confidence=_analysis_confidence(candidate),
+        dimension_scores=[
+            DimensionScore(name="Skills", score=assessment.skills_score, rationale="Scored by the original Outpost fit scorer against requirement-level evidence."),
+            DimensionScore(name="Experience", score=assessment.experience_score, rationale="Scored from demonstrated responsibilities, outcomes, duration clues, and relevant projects."),
+            DimensionScore(name="Role", score=assessment.role_alignment_score, rationale="Scored from the candidate's demonstrated work versus this job's core responsibilities."),
+            DimensionScore(name="Education", score=assessment.education_score, rationale="Only evaluated when the BambooHR job mentions education or certification."),
+        ],
+        requirement_assessments=requirement_assessments,
+        matched_resume_evidence=matched[:6],
+        missing_job_requirements=missing,
+        risks_or_concerns=_risks(candidate, missing),
+        limitations=_analysis_limitations(candidate),
+        signal_summary=_fit_summary(candidate, overall, requirement_assessments),
+        suggested_next_action=_next_action(overall, requirement_assessments),
+        interview_questions=_questions(
+            job,
+            candidate,
+            missing,
+            [
+                (
+                    JobRequirement(
+                        label=item.name,
+                        importance=item.importance,
+                        keywords=[item.normalized_name],
+                    ),
+                    item.evidence[0] if item.evidence else "",
+                )
+                for item in requirement_assessments
+                if item.status == "matched"
+            ],
+        ),
+    )
+    return candidate.model_copy(update={"analysis": analysis})
+
+
+def _outposthr_requirement_assessment(
+    item: Any,
+    candidate: CandidateApplication,
+) -> RequirementAssessment:
+    evidence = [
+        cleaned
+        for cleaned in (_clean_fit_evidence(value, candidate) for value in item.evidence)
+        if cleaned
+    ]
+    status = item.status
+    rationale = item.rationale
+    if status == "matched" and not evidence:
+        status = "partial"
+        rationale = "Related resume context exists, but no concrete evidence survived validation for this requirement."
+    return RequirementAssessment(
+        name=_compact_requirement_name(item.name),
+        normalized_name=item.normalized_name,
+        category=item.category,
+        importance=item.importance,
+        status=status,
+        source_text=item.source_text,
+        evidence=evidence,
+        rationale=rationale,
+    )
+
+
+def _compact_requirement_name(name: str) -> str:
+    cleaned = re.sub(r"\s+", " ", name).strip(" .")
+    cleaned = re.sub(r"^proficient\s+with\s+", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"^experience\s+with\s+", "", cleaned, flags=re.IGNORECASE)
+    if len(cleaned) <= 70:
+        return cleaned
+    separators = r"\s+(?:and|or|with|including)\s+|[,;/]"
+    pieces = [piece.strip(" .") for piece in re.split(separators, cleaned) if piece.strip(" .")]
+    if pieces and len(pieces[0]) >= 4:
+        return _clip_text(pieces[0], 70)
+    return _clip_text(cleaned, 70)
+
+
+def _redact_candidate_header(text: str, candidate: CandidateApplication) -> str:
+    redacted = text
+    for value in (candidate.candidate_name, candidate.email, candidate.phone, candidate.location):
+        if value:
+            redacted = re.sub(re.escape(value), " ", redacted, flags=re.IGNORECASE)
+    redacted = re.sub(r"\S+@\S+", " ", redacted)
+    redacted = re.sub(r"https?://\S+|www\.\S+", " ", redacted, flags=re.IGNORECASE)
+    redacted = re.sub(r"\+?\d[\d\s().-]{7,}\d", " ", redacted)
+    return _strip_markup(redacted)
+
+
+def _clean_fit_evidence(value: str, candidate: CandidateApplication) -> str:
+    cleaned = _redact_candidate_header(value, candidate)
+    cleaned = re.sub(
+        r"^(summary|experience|skills|project|education|additional sections?)\s*:\s*",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    ).strip()
+    generic_patterns = (
+        "highly skilled",
+        "professional with years of experience",
+        "years of experience in developing",
+    )
+    if any(pattern in cleaned.casefold() for pattern in generic_patterns):
+        return ""
+    return _clip_text(cleaned, 120)
+
+
 def _profile_draft_scoring_text(draft: ProfileDraft) -> str:
     parts: list[str] = []
-    contact = draft.contact_info
-    if contact.full_name:
-        parts.append(contact.full_name)
     if draft.summary:
         parts.append(f"Summary: {draft.summary}")
     for item in draft.work_experience:
@@ -644,7 +877,7 @@ def _candidate_scoring_text(candidate: CandidateApplication) -> str:
             structured = ""
         if structured:
             return structured
-    return candidate.resume_text
+    return _redact_candidate_header(candidate.resume_text, candidate)
 
 
 async def _agent_parsed_comparison_text(
@@ -692,6 +925,12 @@ def _read_candidate_cache() -> list[CandidateApplication]:
     if not CANDIDATE_CACHE_FILE.exists():
         return []
     try:
+        metadata = json.loads(CANDIDATE_CACHE_META_FILE.read_text())
+    except (OSError, json.JSONDecodeError):
+        return []
+    if metadata.get("scoringVersion") != OUTPOSTHR_SCORING_VERSION:
+        return []
+    try:
         payload = json.loads(CANDIDATE_CACHE_FILE.read_text())
     except (OSError, json.JSONDecodeError):
         return []
@@ -714,6 +953,9 @@ def _write_job_candidate_cache(
     merged = [*existing, *candidates]
     CANDIDATE_CACHE_FILE.write_text(
         json.dumps([candidate.model_dump(mode="json") for candidate in merged], indent=2)
+    )
+    CANDIDATE_CACHE_META_FILE.write_text(
+        json.dumps({"scoringVersion": OUTPOSTHR_SCORING_VERSION}, indent=2)
     )
 
 
@@ -1097,7 +1339,9 @@ def _soft_keyword_match(keyword: str, resume: str) -> bool:
 
 def _requirement_match_strength(requirement: JobRequirement, resume_text: str) -> float:
     resume = resume_text.casefold()
-    keywords = _meaningful_keywords(requirement.keywords)
+    if not resume.strip():
+        return 0
+    keywords = _core_requirement_keywords(requirement)
     if not keywords:
         return 0
     phrase_hits = [
@@ -1110,13 +1354,46 @@ def _requirement_match_strength(requirement: JobRequirement, resume_text: str) -
         for keyword in keywords
         if " " not in keyword and re.search(rf"\b{re.escape(keyword.casefold())}\b", resume)
     ]
+    required_hits = max(1, min(len(keywords), 3))
+    if len(keywords) >= 4:
+        required_hits = max(3, round(len(keywords) * 0.65))
     if phrase_hits:
         return 1
-    if len(token_hits) >= min(2, len(keywords)):
+    if len(token_hits) >= required_hits:
         return 1
     if len(token_hits) == 1:
         return 0.5
+    if len(token_hits) >= 2:
+        return 0.5
     return 0
+
+
+def _core_requirement_keywords(requirement: JobRequirement) -> list[str]:
+    keywords = _meaningful_keywords(requirement.keywords)
+    generic = {
+        "b2b",
+        "brand",
+        "budget",
+        "campaign",
+        "campaigns",
+        "department",
+        "marketing",
+        "market",
+        "product",
+        "professional",
+        "proficient",
+        "sales",
+        "share",
+        "team",
+        "teams",
+        "years",
+    }
+    core = [
+        keyword
+        for keyword in keywords
+        if " " in keyword or keyword.casefold() not in generic
+    ]
+    return core or keywords
 
 
 def _meaningful_keywords(keywords: list[str]) -> list[str]:
@@ -1143,6 +1420,7 @@ def _meaningful_keywords(keywords: list[str]) -> list[str]:
         "optimize",
         "analyze",
         "oversee",
+        "proficient",
         "understand",
         "preparing",
     }
@@ -1177,6 +1455,8 @@ def _requirement_category(label: str):
 
 def _experience_score(resume_text: str, job_text: str) -> int:
     resume = resume_text.casefold()
+    if not resume.strip():
+        return 0
     years = [int(value) for value in re.findall(r"(\d+)\+?\s+years?", resume)]
     if years:
         max_years = max(years)
@@ -1221,6 +1501,8 @@ def _role_alignment_score(
 
 
 def _education_score(resume_text: str, job_text: str) -> int:
+    if not resume_text.strip():
+        return 0
     job = job_text.casefold()
     if not any(token in job for token in ("degree", "bachelor", "master", "mba", "certification", "certified")):
         return 100
@@ -1282,7 +1564,9 @@ def _sentences(text: str) -> list[str]:
     ]
 
 
-def _clip_text(text: str, limit: int = 150) -> str:
+def _clip_text(text: str | None, limit: int = 150) -> str:
+    if text is None:
+        return ""
     normalized = _strip_markup(text)
     if len(normalized) <= limit:
         return normalized

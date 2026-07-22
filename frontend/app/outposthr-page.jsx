@@ -50,22 +50,14 @@ const fallbackWorkspace = {
 
 const RESUME_PREVIEW_CACHE = "outposthr-resume-preview-v4";
 let workspaceCache = null;
-let workspaceRequest = null;
 
 function loadWorkspace() {
-  if (!workspaceRequest) {
-    workspaceRequest = outpostHrApi
-      .workspace()
-      .then((payload) => {
-        workspaceCache = payload.data || fallbackWorkspace;
-        return workspaceCache;
-      })
-      .catch((error) => {
-        workspaceRequest = null;
-        throw error;
-      });
-  }
-  return workspaceRequest;
+  return outpostHrApi
+    .workspace()
+    .then((payload) => {
+      workspaceCache = payload.data || fallbackWorkspace;
+      return workspaceCache;
+    });
 }
 
 function jobsPath(jobId = "", candidateId = "") {
@@ -998,8 +990,10 @@ function JobDescription({ description }) {
   const blocks = [];
   let bullets = [];
   let bulletMode = false;
-  const headingPattern =
-    /^(about us|who we are|what you'll do|what you will do|what you need|what you bring|minimum qualifications|preferred qualifications|responsibilities|requirements|qualifications|benefits|what you'll love)$/i;
+  const lines = String(description || "Description not available.")
+    .replace(/\r/g, "")
+    .split("\n")
+    .map((line) => line.trim());
 
   const flushBullets = (key) => {
     if (!bullets.length) return;
@@ -1013,22 +1007,19 @@ function JobDescription({ description }) {
     bullets = [];
   };
 
-  String(description || "Description not available.")
-    .replace(/\r/g, "")
-    .split("\n")
-    .forEach((rawLine, index) => {
-      const line = rawLine.trim();
+  lines.forEach((line, index) => {
       if (!line) {
         flushBullets(index);
-        bulletMode = false;
         return;
       }
 
-      const normalized = line.replace(/:$/, "");
-      if (headingPattern.test(normalized)) {
+      if (line === ".") return;
+
+      const heading = normalizeJobHeading(line);
+      if (isJobDescriptionHeading(heading)) {
         flushBullets(index);
-        bulletMode = /responsibilities|what you need|what you bring|minimum qualifications|preferred qualifications|requirements|qualifications/i.test(normalized);
-        blocks.push(<h3 key={`heading-${index}`}>{normalized}</h3>);
+        bulletMode = shouldRenderFollowingLinesAsBullets(heading);
+        blocks.push(<h3 key={`heading-${index}`}>{heading}</h3>);
         return;
       }
 
@@ -1043,11 +1034,56 @@ function JobDescription({ description }) {
       }
 
       flushBullets(index);
+      if (isJobDescriptionSubheading(line, lines[index + 1])) {
+        blocks.push(<h4 key={`subheading-${index}`}>{line.replace(/[.:]$/, "")}</h4>);
+        return;
+      }
       blocks.push(<p key={`paragraph-${index}`}>{line}</p>);
     });
 
   flushBullets("end");
   return <div className="job-description">{blocks}</div>;
+}
+
+function normalizeJobHeading(line) {
+  return line
+    .replace(/[“”]/g, '"')
+    .replace(/[‘’]/g, "'")
+    .replace(/\s+/g, " ")
+    .replace(/:$/, "")
+    .trim();
+}
+
+function isJobDescriptionHeading(line) {
+  const normalized = normalizeJobHeading(line).toLowerCase();
+  return (
+    /^(about us|who we are)$/.test(normalized) ||
+    /^what (you'll|you will|youll) do$/.test(normalized) ||
+    /^what (you'll|you will|youll) love about us$/.test(normalized) ||
+    /^what (we'll|we will|well) love about you$/.test(normalized) ||
+    /^what you need( to get the job done)?(?: \(.*\))?$/.test(normalized) ||
+    /^what (will make us really love you|you bring)(?: \(.*\))?$/.test(normalized) ||
+    /^(responsibilities|requirements|qualifications|minimum qualifications|preferred qualifications|benefits)$/.test(normalized) ||
+    /^you will$/.test(normalized)
+  );
+}
+
+function shouldRenderFollowingLinesAsBullets(line) {
+  return /responsibilities|you will|what you need|what you bring|minimum qualifications|preferred qualifications|requirements|qualifications|what we'll love about you|what will make us really love you/i.test(
+    normalizeJobHeading(line),
+  );
+}
+
+function isJobDescriptionSubheading(line, nextLine = "") {
+  const normalized = normalizeJobHeading(line);
+  if (!nextLine?.trim()) return false;
+  if (!/[.:]$/.test(line)) return false;
+  if (normalized.length > 54) return false;
+  if (/[!?]/.test(normalized)) return false;
+  const words = normalized.replace(/[.:]$/, "").split(/\s+/);
+  if (words.length > 7) return false;
+  const lowerWords = words.filter((word) => /^[a-z]/.test(word));
+  return lowerWords.length <= 2;
 }
 
 function JobOpeningCard({ expanded, job, onOpenCandidates, onToggle }) {

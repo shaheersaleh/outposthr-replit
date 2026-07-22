@@ -111,7 +111,7 @@ export const outpostHrApi = {
   scoreJob: (jobId) =>
     request(`/api/v1/outposthr/jobs/${encodeURIComponent(jobId)}/score`, {
       method: "POST",
-      timeoutMs: 30000,
+      timeoutMs: 180000,
     }),
   resume: (applicationId) =>
     requestBlob(`/api/v1/outposthr/applications/${encodeURIComponent(applicationId)}/resume`),
