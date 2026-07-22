@@ -69,12 +69,14 @@ function jobsPath(jobId = "", candidateId = "") {
 }
 
 function resumeDownloadName(candidate, filename) {
-  if (filename) return filename;
+  if (filename) {
+    return filename.toLowerCase().endsWith(".pdf") ? filename : `${filename}.pdf`;
+  }
   const slug = (candidate.candidateName || "candidate")
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-|-$/g, "");
-  return `${slug || "candidate"}-resume`;
+  return `${slug || "candidate"}-resume.pdf`;
 }
 
 function saveBlob(blob, filename) {
@@ -107,6 +109,60 @@ async function writeCachedResume(cacheKey, blob, contentType) {
   } catch {
     // CacheStorage is unavailable in some browsers and privacy modes.
   }
+}
+
+async function canvasToPngBlob(canvas) {
+  return new Promise((resolve, reject) => {
+    canvas.toBlob((blob) => {
+      if (blob) {
+        resolve(blob);
+      } else {
+        reject(new Error("Could not render this PDF page."));
+      }
+    }, "image/png");
+  });
+}
+
+async function renderPdfBlobToPageUrls(blob) {
+  const pdfjs = await import("pdfjs-dist/build/pdf.mjs");
+  pdfjs.GlobalWorkerOptions.workerSrc ||= new URL(
+    "pdfjs-dist/build/pdf.worker.min.mjs",
+    import.meta.url,
+  ).toString();
+
+  const pdfDocument = await pdfjs.getDocument({ data: new Uint8Array(await blob.arrayBuffer()) }).promise;
+  const pageCount = pdfDocument.numPages || 0;
+  if (!pageCount) {
+    await pdfDocument.destroy();
+    throw new Error("This resume PDF has no pages.");
+  }
+  if (pageCount > 20) {
+    await pdfDocument.destroy();
+    throw new Error("This resume PDF has too many pages to preview.");
+  }
+
+  const pageUrls = [];
+  try {
+    for (let pageNumber = 1; pageNumber <= pageCount; pageNumber += 1) {
+      const page = await pdfDocument.getPage(pageNumber);
+      const viewport = page.getViewport({ scale: 2 });
+      const canvas = document.createElement("canvas");
+      const context = canvas.getContext("2d", { alpha: false });
+      if (!context) throw new Error("Could not initialize the PDF canvas renderer.");
+      canvas.width = Math.ceil(viewport.width);
+      canvas.height = Math.ceil(viewport.height);
+      await page.render({ canvasContext: context, viewport }).promise;
+      const pageBlob = await canvasToPngBlob(canvas);
+      pageUrls.push(URL.createObjectURL(pageBlob));
+      page.cleanup();
+    }
+  } catch (error) {
+    pageUrls.forEach((url) => URL.revokeObjectURL(url));
+    throw error;
+  } finally {
+    await pdfDocument.destroy();
+  }
+  return pageUrls;
 }
 
 function initials(name = "HR") {
@@ -440,15 +496,14 @@ export default function OutpostHRPage({
     }
   }
 
-  async function viewResume(candidate) {
-    setResumeLoadingId(candidate.id);
+  async function loadServerResumePageUrls(candidate) {
+    const metadata = await outpostHrApi.resumePages(candidate.id);
+    const pageCount = metadata.data?.pageCount || 0;
+    if (!pageCount) {
+      throw new Error("This resume preview has no rendered pages.");
+    }
+    const pageUrls = [];
     try {
-      const metadata = await outpostHrApi.resumePages(candidate.id);
-      const pageCount = metadata.data?.pageCount || 0;
-      if (!pageCount) {
-        throw new Error("This resume preview has no rendered pages.");
-      }
-      const pageUrls = [];
       for (let pageNumber = 1; pageNumber <= pageCount; pageNumber += 1) {
         const cacheKey = `${window.location.origin}/__outposthr_resume_page/${candidate.id}/${pageNumber}`;
         let blob = await readCachedResume(cacheKey);
@@ -459,13 +514,59 @@ export default function OutpostHRPage({
         }
         pageUrls.push(URL.createObjectURL(blob));
       }
+    } catch (error) {
+      pageUrls.forEach((url) => URL.revokeObjectURL(url));
+      throw error;
+    }
+    return {
+      filename: metadata.data?.filename || "resume.pdf",
+      pageUrls,
+    };
+  }
+
+  async function loadResumePdf(candidate) {
+    const cacheKey = `${window.location.origin}/__outposthr_resume_download/${candidate.id}`;
+    let blob = await readCachedResume(cacheKey);
+    let filename = "";
+    if (!blob) {
+      const response = await outpostHrApi.resumeDownload(candidate.id);
+      blob = response.blob;
+      filename = response.filename;
+      await writeCachedResume(cacheKey, response.blob, response.contentType);
+    }
+    return {
+      blob,
+      filename: resumeDownloadName(candidate, filename),
+    };
+  }
+
+  async function viewResume(candidate) {
+    setResumeLoadingId(candidate.id);
+    try {
+      const { filename, pageUrls } = await loadServerResumePageUrls(candidate);
       setResumePreview({
         candidate,
-        filename: metadata.data?.filename || "resume.pdf",
+        filename,
         pageUrls,
       });
     } catch (error) {
-      setToast(error instanceof Error ? error.message : "Could not open this candidate resume.");
+      try {
+        const { blob, filename } = await loadResumePdf(candidate);
+        const pageUrls = await renderPdfBlobToPageUrls(blob);
+        setResumePreview({
+          candidate,
+          filename,
+          pageUrls,
+        });
+      } catch (fallbackError) {
+        setToast(
+          fallbackError instanceof Error
+            ? fallbackError.message
+            : error instanceof Error
+              ? error.message
+              : "Could not open this candidate resume.",
+        );
+      }
     } finally {
       setResumeLoadingId("");
     }
@@ -474,10 +575,8 @@ export default function OutpostHRPage({
   async function downloadResume(candidate) {
     setResumeDownloadId(candidate.id);
     try {
-      const response = await outpostHrApi.resumeDownload(candidate.id);
-      const cacheKey = `${window.location.origin}/__outposthr_resume_download/${candidate.id}`;
-      await writeCachedResume(cacheKey, response.blob, response.contentType);
-      saveBlob(response.blob, resumeDownloadName(candidate, response.filename));
+      const { blob, filename } = await loadResumePdf(candidate);
+      saveBlob(blob, filename);
       setToast("Resume downloaded and stored in the local browser cache.");
     } catch (error) {
       setToast(error instanceof Error ? error.message : "Could not download this candidate resume.");

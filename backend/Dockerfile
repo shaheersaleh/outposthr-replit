@@ -11,7 +11,7 @@ ENV API_HOST=0.0.0.0 \
     XDG_CACHE_HOME=/var/cache/outpost
 
 RUN apt-get update \
-    && apt-get install --no-install-recommends -y ca-certificates curl fontconfig poppler-utils tesseract-ocr \
+    && apt-get install --no-install-recommends -y ca-certificates curl fontconfig tesseract-ocr \
     && case "$TARGETARCH" in \
          amd64) TECTONIC_TARGET="x86_64-unknown-linux-musl"; TECTONIC_SHA256="60b13a0826ae7ad9ce34b4a2df06bff2cfcfa6dda8a915477c0cbb84e1a4a902" ;; \
          arm64) TECTONIC_TARGET="aarch64-unknown-linux-musl"; TECTONIC_SHA256="f9aa39017dbd51f111fdb93dda222178cbe51c8193508fc567b523cc74fff9c1" ;; \

@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timezone
 from io import BytesIO
-import shutil
+import importlib.util
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -19,7 +19,6 @@ from app.outposthr.service import (
     _candidate_from_bamboohr,
     candidates_for_job_for_settings,
     _ensure_list,
-    _find_office_converter,
     _fit_resume_snapshot,
     _job_from_bamboohr,
     _render_pdf_preview_pages,
@@ -80,6 +79,13 @@ class OutpostHRServiceTests(unittest.TestCase):
         self.assertEqual(scored.analysis.confidence, "high")
         self.assertIn("PostgreSQL experience", scored.analysis.matched_resume_evidence)
         self.assertIn("Python API development", scored.analysis.missing_job_requirements)
+        self.assertTrue(
+            any(
+                assessment.status in {"matched", "partial"}
+                and any("Python APIs" in evidence for evidence in assessment.evidence)
+                for assessment in scored.analysis.requirement_assessments
+            )
+        )
         self.assertTrue(
             any("python api development" in question for question in scored.analysis.interview_questions)
         )
@@ -472,18 +478,9 @@ class OutpostHRServiceTests(unittest.TestCase):
 
         self.assertEqual(text, "Built FastAPI services\n\nOwned PostgreSQL reliability")
 
-    def test_office_converter_lookup_uses_cli_converter(self) -> None:
-        with patch(
-            "app.outposthr.service.shutil.which",
-            side_effect=lambda executable: "/usr/bin/libreoffice"
-            if executable == "libreoffice"
-            else None,
-        ):
-            self.assertEqual(_find_office_converter(), "/usr/bin/libreoffice")
-
     def test_resume_pdf_preview_pages_render_to_png(self) -> None:
-        if not shutil.which("pdftoppm"):
-            self.skipTest("pdftoppm is not installed")
+        if not importlib.util.find_spec("pypdfium2"):
+            self.skipTest("pypdfium2 is not installed")
 
         pdf = _text_to_pdf_preview("Built Python APIs with PostgreSQL.", "resume.txt")
 

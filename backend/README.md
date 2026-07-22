@@ -234,18 +234,19 @@ untrusted mode. The response is a downloadable `application/pdf`.
    ollama serve
    ```
 
-4. Install Tectonic, Poppler, Tesseract, and the updated backend dependencies:
+4. Install the updated backend dependencies:
 
    ```bash
-   brew install tectonic poppler tesseract
    cd backend
    .venv/bin/python -m pip install -e .
    ```
 
-   For production, use the checked-in `backend/Dockerfile`. It installs the official
-   Tectonic 0.16.9 musl binary for AMD64 or ARM64, verifies the release SHA-256,
-   pre-warms the exact TeX bundle used by the resume template, and installs Poppler
-   plus Tesseract for layout-aware extraction with OCR fallback.
+   The OutpostHR resume viewer renders PDF pages through the Python `pypdfium2`
+   package, so Poppler is not a manual host dependency. For production, use the
+   checked-in `backend/Dockerfile`. It installs the official Tectonic 0.16.9 musl
+   binary for AMD64 or ARM64, verifies the release SHA-256, pre-warms the exact TeX
+   bundle used by the resume template, and installs Tesseract for optional OCR
+   fallback.
 
 5. Restart the FastAPI process. Environment changes are read at startup.
 6. Sign in to Outpost. Open **Resume Tailoring** for a manual conversational

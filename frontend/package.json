@@ -6,15 +6,20 @@
     "node": ">=22.13.0"
   },
   "scripts": {
+    "predev": "node ../scripts/ensure-frontend-deps.mjs",
     "dev": "next dev --webpack",
+    "prebuild": "node ../scripts/ensure-frontend-deps.mjs",
     "build": "next build --webpack",
     "start": "next start",
+    "prelint": "node ../scripts/ensure-frontend-deps.mjs",
     "lint": "eslint .",
+    "precheck": "node ../scripts/ensure-frontend-deps.mjs",
     "check": "npm run lint"
   },
   "dependencies": {
     "lucide-react": "^0.468.0",
     "next": "16.2.6",
+    "pdfjs-dist": "6.1.200",
     "react": "19.2.6",
     "react-dom": "19.2.6"
   },

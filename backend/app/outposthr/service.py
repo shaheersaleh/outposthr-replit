@@ -1,17 +1,13 @@
 from __future__ import annotations
 
-from contextlib import redirect_stderr
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import html
 import json
-import os
-from io import BytesIO, StringIO
+from io import BytesIO
 from pathlib import Path
 import re
-import shutil
-import subprocess
 from tempfile import TemporaryDirectory
 from typing import Any
 from uuid import uuid4
@@ -28,6 +24,7 @@ from ..fit_scoring.schemas import FitAssessment, final_score
 from ..onboarding.agent import parse_resume_with_agent
 from ..onboarding.parser import extract_pdf_text_result
 from ..onboarding.schemas import ProfileDraft
+from ..pdf_rendering import render_pdf_pages_to_png
 from .schemas import (
     BambooHREndpoint,
     BambooHRJob,
@@ -1031,15 +1028,7 @@ def _pdf_resume_preview(
         try:
             metadata = json.loads(meta_path.read_text())
             preview_engine = metadata.get("previewEngine")
-            stale_text_preview = (
-                preview_engine == "text"
-                and _is_office_document(content, content_type, filename)
-                and _has_office_pdf_converter()
-            )
-            if (
-                preview_engine in {"libreoffice", "raw-pdf", "text"}
-                and not stale_text_preview
-            ):
+            if preview_engine in {"raw-pdf", "text"}:
                 return (
                     preview_path.read_bytes(),
                     "application/pdf",
@@ -1048,19 +1037,15 @@ def _pdf_resume_preview(
         except (OSError, json.JSONDecodeError):
             pass
 
-    converted = _office_document_to_pdf_preview(content, filename)
-    if converted:
-        preview_pdf, preview_engine = converted
-    else:
-        text = _resume_text_from_bytes(content, content_type)
-        if not text:
-            text = (
-                "OutpostHR downloaded this BambooHR resume attachment, but the file "
-                "type could not be converted into readable preview text."
-            )
+    text = _resume_text_from_bytes(content, content_type)
+    if not text:
+        text = (
+            "OutpostHR downloaded this BambooHR resume attachment, but the file "
+            "type could not be converted into readable preview text."
+        )
 
-        preview_pdf = _text_to_pdf_preview(text, filename)
-        preview_engine = "text"
+    preview_pdf = _text_to_pdf_preview(text, filename)
+    preview_engine = "text"
     preview_filename = f"{Path(filename).stem or 'resume'}-preview.pdf"
     RESUME_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     preview_path.write_bytes(preview_pdf)
@@ -1081,10 +1066,6 @@ def _pdf_resume_preview(
 def _render_pdf_preview_pages(application_id: int, pdf: bytes) -> list[Path]:
     if not pdf.startswith(b"%PDF"):
         raise RuntimeError("Resume preview is not a PDF.")
-
-    renderer = shutil.which("pdftoppm")
-    if not renderer:
-        raise RuntimeError("PDF page renderer is unavailable. Install poppler-utils.")
 
     digest = hashlib.sha256(pdf).hexdigest()
     page_dir = _resume_page_cache_dir(application_id)
@@ -1114,29 +1095,7 @@ def _render_pdf_preview_pages(application_id: int, pdf: bytes) -> list[Path]:
 
     with TemporaryDirectory(prefix="outposthr-resume-pages-") as directory:
         root = Path(directory)
-        pdf_path = root / "resume.pdf"
-        prefix = root / "page"
-        pdf_path.write_bytes(pdf)
-        completed = subprocess.run(
-            [
-                renderer,
-                "-png",
-                "-r",
-                "160",
-                "-f",
-                "1",
-                "-l",
-                str(page_count),
-                str(pdf_path),
-                str(prefix),
-            ],
-            capture_output=True,
-            check=False,
-            timeout=45,
-        )
-        if completed.returncode != 0:
-            raise RuntimeError("Could not render resume PDF pages.")
-        rendered_pages = sorted(root.glob("page-*.png"))
+        rendered_pages = render_pdf_pages_to_png(pdf, root, dpi=160, max_pages=20)
         if len(rendered_pages) != page_count:
             raise RuntimeError("Resume PDF page render was incomplete.")
         cached_pages: list[Path] = []
@@ -1156,180 +1115,6 @@ def _render_pdf_preview_pages(application_id: int, pdf: bytes) -> list[Path]:
         )
     )
     return cached_pages
-
-
-def _office_document_to_pdf_preview(content: bytes, filename: str) -> tuple[bytes, str] | None:
-    converted = _office_document_to_pdf_with_pandoc(content, filename)
-    if converted:
-        return converted
-
-    converter = _find_office_converter()
-    if not converter:
-        return None
-
-    suffix = Path(filename).suffix.lower()
-    if suffix not in {".doc", ".docx", ".odt", ".rtf"}:
-        suffix = ".docx" if content.startswith(b"PK") else suffix
-    if suffix not in {".doc", ".docx", ".odt", ".rtf"}:
-        return None
-
-    try:
-        with TemporaryDirectory(prefix="outposthr-resume-office-") as directory:
-            root = Path(directory)
-            profile = root / "lo-profile"
-            runtime = root / "lo-runtime"
-            runtime.mkdir()
-            source_path = root / f"resume{suffix}"
-            source_path.write_bytes(content)
-            completed = subprocess.run(
-                [
-                    converter,
-                    "--headless",
-                    "--nologo",
-                    "--nofirststartwizard",
-                    "--nodefault",
-                    "--nolockcheck",
-                    f"-env:UserInstallation=file://{profile}",
-                    "--convert-to",
-                    "pdf",
-                    "--outdir",
-                    str(root),
-                    str(source_path),
-                ],
-                check=False,
-                capture_output=True,
-                env={
-                    **dict(os.environ),
-                    "HOME": str(profile),
-                    "XDG_CONFIG_HOME": str(profile / "config"),
-                    "XDG_CACHE_HOME": str(profile / "cache"),
-                    "XDG_RUNTIME_DIR": str(runtime),
-                    "SAL_USE_VCLPLUGIN": "svp",
-                },
-                timeout=20,
-            )
-            output_path = source_path.with_suffix(".pdf")
-            if completed.returncode != 0 or not output_path.exists():
-                return None
-            pdf = output_path.read_bytes()
-            if pdf.startswith(b"%PDF"):
-                return pdf, "libreoffice"
-    except Exception:
-        return None
-    return None
-
-
-def _office_document_to_pdf_with_pandoc(content: bytes, filename: str) -> tuple[bytes, str] | None:
-    converter = shutil.which("pandoc")
-    if not converter:
-        return None
-
-    suffix = Path(filename).suffix.lower()
-    if suffix not in {".docx", ".odt", ".rtf"}:
-        suffix = ".docx" if content.startswith(b"PK") else suffix
-    if suffix not in {".docx", ".odt", ".rtf"}:
-        return None
-
-    try:
-        with TemporaryDirectory(prefix="outposthr-resume-pandoc-") as directory:
-            root = Path(directory)
-            source_path = root / f"resume{suffix}"
-            html_path = root / "resume.html"
-            source_path.write_bytes(content)
-            completed = subprocess.run(
-                [
-                    converter,
-                    str(source_path),
-                    "--standalone",
-                    "--to",
-                    "html",
-                    "--output",
-                    str(html_path),
-                ],
-                capture_output=True,
-                check=False,
-                timeout=20,
-            )
-            if completed.returncode != 0 or not html_path.exists():
-                return None
-            with redirect_stderr(StringIO()):
-                from weasyprint import HTML
-
-                pdf = HTML(filename=str(html_path)).write_pdf()
-            if pdf.startswith(b"%PDF"):
-                return pdf, "pandoc-html"
-    except Exception:
-        pass
-
-    try:
-        with TemporaryDirectory(prefix="outposthr-resume-pandoc-text-") as directory:
-            root = Path(directory)
-            source_path = root / f"resume{suffix}"
-            text_path = root / "resume.txt"
-            source_path.write_bytes(content)
-            completed = subprocess.run(
-                [
-                    converter,
-                    str(source_path),
-                    "--to",
-                    "plain",
-                    "--wrap",
-                    "preserve",
-                    "--output",
-                    str(text_path),
-                ],
-                capture_output=True,
-                check=False,
-                timeout=20,
-            )
-            if completed.returncode != 0 or not text_path.exists():
-                return None
-            text = text_path.read_text(encoding="utf-8", errors="replace").strip()
-            if text:
-                return _text_to_pdf_preview(text, filename), "pandoc-text"
-    except Exception:
-        return None
-    return None
-
-
-def _has_office_pdf_converter() -> bool:
-    return bool(shutil.which("pandoc") or _find_office_converter())
-
-
-def _is_office_document(content: bytes, content_type: str, filename: str) -> bool:
-    suffix = Path(filename).suffix.lower()
-    normalized_type = content_type.partition(";")[0].strip().casefold()
-    return (
-        suffix in {".doc", ".docx", ".odt", ".rtf"}
-        or normalized_type
-        in {
-            "application/msword",
-            "application/rtf",
-            "application/vnd.oasis.opendocument.text",
-            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        }
-        or content.startswith(b"PK")
-    )
-
-
-def _find_office_converter() -> str | None:
-    for executable in ("libreoffice", "soffice", "lowriter"):
-        converter = shutil.which(executable)
-        if converter:
-            return converter
-
-    candidates = [
-        "/opt/homebrew/bin/libreoffice",
-        "/usr/local/bin/libreoffice",
-        r"C:\Program Files\LibreOffice\program\soffice.exe",
-        r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
-        r"C:\Program Files\OpenOffice 4\program\soffice.exe",
-        r"C:\Program Files (x86)\OpenOffice 4\program\soffice.exe",
-    ]
-    for candidate in candidates:
-        if Path(candidate).is_file():
-            return candidate
-    return None
 
 
 def _text_to_pdf_preview(text: str, source_filename: str) -> bytes:
