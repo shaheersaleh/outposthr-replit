@@ -33,8 +33,8 @@
   const BAMBOO_LAST_EMAIL_COLUMN_WIDTH = 180;
   const BAMBOO_SCORE_COLUMN_WIDTH = 72;
   const BAMBOO_NATIVE_ACTION_COLUMN_WIDTH = 104;
-  const BAMBOO_STARTUP_STABLE_MS = 450;
-  const BAMBOO_STARTUP_MAX_WAIT_MS = 1800;
+  const BAMBOO_STARTUP_STABLE_MS = 250;
+  const BAMBOO_STARTUP_MAX_WAIT_MS = 900;
   const BAMBOO_MUTATION_DEBOUNCE_MS = 90;
 
   const root = document.createElement("section");
@@ -174,9 +174,8 @@
       if (!state.selectedJobId) {
         state.selectedJobId = inferJobFromBambooUrl() || "";
       }
-      annotateBambooTables();
       if (state.selectedJobId && !state.candidatesByJob.has(state.selectedJobId)) {
-        await loadCandidates(state.selectedJobId);
+        await loadCandidates(state.selectedJobId, { deferAnnotate: true });
       }
     } catch (error) {
       const visibleJobs = scrapeBambooJobsFromPage();
@@ -200,7 +199,6 @@
         if (!state.selectedJobId) {
           state.selectedJobId = inferJobFromBambooUrl() || "";
         }
-        annotateBambooTables();
       } else {
         state.dataMode = "backend";
         state.notice = "";
@@ -231,11 +229,11 @@
     render();
   }
 
-  async function loadCandidates(jobId) {
+  async function loadCandidates(jobId, options = {}) {
     if (!jobId) return;
     state.jobLoading = true;
     state.error = "";
-    render();
+    if (!options.deferAnnotate) render();
     try {
       const payload = await apiJson(`/api/v1/outposthr/jobs/${encodeURIComponent(jobId)}/candidates`);
       const data = payload.data || {};
@@ -243,7 +241,6 @@
       state.notice = "";
       updateJob(data.job);
       state.candidatesByJob.set(jobId, data.candidates || []);
-      annotateBambooTables();
     } catch (error) {
       if (state.dataMode === "page") {
         state.notice = `${errorMessage(error)} Connect backend BambooHR credentials to load applicants for this job.`;
@@ -253,8 +250,10 @@
       }
     } finally {
       state.jobLoading = false;
-      render();
-      annotateBambooTables();
+      if (!options.deferAnnotate) {
+        render();
+        annotateBambooTables();
+      }
     }
   }
 
@@ -761,6 +760,7 @@
       scheduleStartupAnnotation();
       return;
     }
+    clearStartupAnnotationGate();
     ensureJobScoringPanel();
     ensureRankButton();
     removeRankedCandidatesPanels();
@@ -771,6 +771,12 @@
       clearBambooCandidateColumnLayout();
       clearBambooCandidateAnnotations();
     }
+  }
+
+  function clearStartupAnnotationGate() {
+    if (startupAnnotationGateOpen) return;
+    startupAnnotationGateOpen = true;
+    window.clearTimeout(startupAnnotationTimer);
   }
 
   function ensureJobScoringPanel() {
