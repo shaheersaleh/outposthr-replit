@@ -45,6 +45,7 @@ class BambooHRJob(ApiModel):
     candidate_count: int = Field(ge=0)
     new_candidate_count: int = Field(ge=0)
     description: str
+    posting_url: str = ""
     requirements: list[JobRequirement] = Field(default_factory=list, max_length=40)
 
 
@@ -61,11 +62,32 @@ class DimensionScore(ApiModel):
     rationale: str
 
 
+class RequirementAssessment(ApiModel):
+    name: str = Field(min_length=1, max_length=200)
+    normalized_name: str = Field(min_length=1, max_length=200)
+    category: Literal[
+        "technical_skill",
+        "tool_or_platform",
+        "domain_knowledge",
+        "responsibility",
+        "professional_experience",
+        "seniority",
+        "education_or_certification",
+        "soft_skill",
+    ] = "responsibility"
+    importance: Literal["required", "preferred"] = "required"
+    status: Literal["matched", "partial", "missing", "not_applicable"]
+    source_text: str = Field(default="", max_length=500)
+    evidence: list[str] = Field(default_factory=list, max_length=8)
+    rationale: str = Field(min_length=1, max_length=500)
+
+
 class CandidateAnalysis(ApiModel):
     overall_score: int = Field(ge=0, le=100)
     band: ScoreBand
     confidence: AnalysisConfidence = "medium"
     dimension_scores: list[DimensionScore]
+    requirement_assessments: list[RequirementAssessment] = Field(default_factory=list)
     matched_resume_evidence: list[str]
     missing_job_requirements: list[str]
     risks_or_concerns: list[str]
@@ -82,6 +104,8 @@ class CandidateApplication(ApiModel):
     job_id: str
     candidate_name: str
     email: str
+    phone: str = ""
+    location: str = ""
     source: str
     status: str
     rating: int | None = Field(default=None, ge=1, le=5)

@@ -17,6 +17,7 @@ import zipfile
 from xml.etree import ElementTree
 
 import httpx
+from bs4 import BeautifulSoup
 
 from ..config import Settings
 from ..onboarding.parser import extract_pdf_text_result
@@ -31,6 +32,7 @@ from .schemas import (
     DraftWritebackRequest,
     JobRequirement,
     OutpostHRWorkspace,
+    RequirementAssessment,
     ScoreRun,
 )
 
@@ -69,6 +71,12 @@ BAMBOOHR_ATS_ENDPOINTS = [
         scope="company_file",
     ),
     BambooHREndpoint(
+        purpose="Fetch public BambooHR careers JSON with full job description when the posting is public.",
+        method="GET",
+        path="/careers/{jobId}/detail",
+        scope="public",
+    ),
+    BambooHREndpoint(
         purpose="Fetch company applicant statuses for recommendations.",
         method="GET",
         path="/api/v1/applicant_tracking/statuses",
@@ -95,6 +103,7 @@ DEMO_JOBS = [
         posted_at=datetime(2026, 7, 2, 14, 30, tzinfo=timezone.utc),
         candidate_count=6,
         new_candidate_count=3,
+        posting_url="",
         description=(
             "Own HR operations programs across onboarding, employee relations, "
             "people analytics, manager enablement, and compliance workflows."
@@ -118,6 +127,7 @@ DEMO_JOBS = [
         posted_at=datetime(2026, 7, 10, 16, 0, tzinfo=timezone.utc),
         candidate_count=12,
         new_candidate_count=5,
+        posting_url="",
         description=(
             "Run full-cycle technical recruiting for engineering, product, and "
             "data teams with strong candidate experience and pipeline reporting."
@@ -255,7 +265,12 @@ def demo_workspace() -> OutpostHRWorkspace:
 
 async def bamboohr_workspace(settings: Settings) -> OutpostHRWorkspace:
     jobs = await bamboohr_jobs(settings)
-    cached_candidates = _read_candidate_cache()
+    jobs_by_id = {job.id: job for job in jobs}
+    cached_candidates = [
+        score_candidate(candidate, jobs_by_id[candidate.job_id])
+        for candidate in _read_candidate_cache()
+        if candidate.job_id in jobs_by_id
+    ]
 
     return OutpostHRWorkspace(
         integration_mode="bamboohr",
@@ -279,7 +294,11 @@ async def bamboohr_jobs(settings: Settings) -> list[BambooHRJob]:
         "/api/v1/applicant_tracking/jobs",
         params={"statusGroups": "DRAFT_AND_OPEN"},
     )
-    return [_job_from_bamboohr(item) for item in _ensure_list(jobs_payload)]
+    jobs: list[BambooHRJob] = []
+    for item in _ensure_list(jobs_payload):
+        detail = await client.public_job_detail(int(item.get("id") or 0))
+        jobs.append(_job_from_bamboohr(item, detail))
+    return jobs
 
 
 def job_for_candidate(candidate: CandidateApplication) -> BambooHRJob:
@@ -306,7 +325,7 @@ async def candidates_for_job_for_settings(
             raise KeyError(job_id)
         cached = [candidate for candidate in _read_candidate_cache() if candidate.job_id == job_id]
         if cached and not force_refresh:
-            return job, _rank_candidates(cached)
+            return job, _rank_candidates([score_candidate(candidate, job) for candidate in cached])
         return job, await bamboohr_candidates_for_job(settings, job)
 
     job = get_job(job_id)
@@ -417,38 +436,82 @@ async def resume_file_for_application(
 
 def score_candidate(candidate: CandidateApplication, job: BambooHRJob) -> CandidateApplication:
     resume = candidate.resume_text.casefold()
-    matched = []
+    matched: list[str] = []
     matched_requirements: list[tuple[JobRequirement, str]] = []
-    missing = []
+    missing: list[str] = []
+    requirement_assessments: list[RequirementAssessment] = []
     required_hits = 0
     preferred_hits = 0
     evidence_label = _comparison_evidence_label(candidate)
 
     for requirement in job.requirements:
-        hit = any(keyword.casefold() in resume for keyword in requirement.keywords)
+        match_strength = _requirement_match_strength(requirement, candidate.resume_text)
+        hit = match_strength >= 1
+        partial = match_strength > 0 and not hit
         if hit:
-            excerpt = _evidence_excerpt(candidate.resume_text, requirement.keywords)
+            excerpt = _evidence_excerpt(candidate.resume_text, _meaningful_keywords(requirement.keywords))
             if requirement.importance == "required":
                 required_hits += 1
             else:
                 preferred_hits += 1
             matched_requirements.append((requirement, excerpt))
-            matched.append(
-                f"{candidate.candidate_name}'s {evidence_label} supports: {requirement.label}."
-                + (f" Evidence: {excerpt}" if excerpt else "")
+            matched.append(requirement.label)
+            requirement_assessments.append(
+                RequirementAssessment(
+                    name=requirement.label,
+                    normalized_name=_normalized_requirement_name(requirement.label),
+                    category=_requirement_category(requirement.label),
+                    importance=requirement.importance,
+                    status="matched",
+                    source_text=requirement.label,
+                    evidence=[excerpt] if excerpt else [],
+                    rationale=f"{evidence_label.capitalize()} includes direct evidence for this requirement.",
+                )
+            )
+        elif partial:
+            excerpt = _evidence_excerpt(candidate.resume_text, _meaningful_keywords(requirement.keywords))
+            missing.append(requirement.label)
+            requirement_assessments.append(
+                RequirementAssessment(
+                    name=requirement.label,
+                    normalized_name=_normalized_requirement_name(requirement.label),
+                    category=_requirement_category(requirement.label),
+                    importance=requirement.importance,
+                    status="partial",
+                    source_text=requirement.label,
+                    evidence=[excerpt] if excerpt else [],
+                    rationale="Related evidence appears in the resume, but it does not clearly prove this requirement.",
+                )
             )
         else:
             missing.append(requirement.label)
+            requirement_assessments.append(
+                RequirementAssessment(
+                    name=requirement.label,
+                    normalized_name=_normalized_requirement_name(requirement.label),
+                    category=_requirement_category(requirement.label),
+                    importance=requirement.importance,
+                    status="missing",
+                    source_text=requirement.label,
+                    evidence=[],
+                    rationale="No clear resume evidence was found for this requirement.",
+                )
+            )
 
     required_total = sum(1 for item in job.requirements if item.importance == "required")
     preferred_total = sum(1 for item in job.requirements if item.importance == "preferred")
     required_score = required_hits / max(1, required_total)
     preferred_score = preferred_hits / preferred_total if preferred_total else 1
     skills_score = round((required_score * 0.85 + preferred_score * 0.15) * 100)
-    experience_score = 88 if "eight years" in resume or "six years" in resume else 68 if "five years" in resume else 55
-    signal_score = _signal_score(candidate)
-    rating_score = 50 if candidate.rating is None else min(100, candidate.rating * 20)
-    overall = round(skills_score * 0.45 + experience_score * 0.25 + signal_score * 0.2 + rating_score * 0.1)
+    experience_score = _experience_score(candidate.resume_text, job.description)
+    role_score = _role_alignment_score(job, candidate.resume_text, requirement_assessments)
+    education_score = _education_score(candidate.resume_text, job.description)
+    overall = round(
+        skills_score * 0.45
+        + experience_score * 0.30
+        + role_score * 0.20
+        + education_score * 0.05
+    )
     if candidate.resume_parse_status in {"missing", "failed"}:
         overall = min(overall, 42)
     elif candidate.resume_parse_status == "partial" and candidate.resume_text_length < 80:
@@ -459,24 +522,18 @@ def score_candidate(candidate: CandidateApplication, job: BambooHRJob) -> Candid
         band=_band(overall),
         confidence=_analysis_confidence(candidate),
         dimension_scores=[
-            DimensionScore(
-                name="Requirement match",
-                score=skills_score,
-                rationale=(
-                    f"{required_hits} of {required_total or 0} required signals and "
-                    f"{preferred_hits} of {preferred_total or 0} preferred signals matched."
-                ),
-            ),
-            DimensionScore(name="Experience depth", score=experience_score, rationale="Estimated from resume seniority and domain language."),
-            DimensionScore(name="Assessment and interview signals", score=signal_score, rationale="Positive and concern signals from BambooHR notes are weighted conservatively."),
-            DimensionScore(name="BambooHR rating", score=rating_score, rationale="Uses the available BambooHR 1-5 candidate rating when present."),
+            DimensionScore(name="Skills", score=skills_score, rationale=f"{required_hits} of {required_total or 0} required requirements and {preferred_hits} of {preferred_total or 0} preferred requirements matched."),
+            DimensionScore(name="Experience", score=experience_score, rationale="Estimated from resume seniority, duration clues, responsibilities, and outcomes."),
+            DimensionScore(name="Role", score=role_score, rationale="Measures how closely the resume evidence aligns with this job's core responsibilities."),
+            DimensionScore(name="Education", score=education_score, rationale="Education is only penalized when the job explicitly asks for a degree or certification."),
         ],
+        requirement_assessments=requirement_assessments,
         matched_resume_evidence=matched[:6],
         missing_job_requirements=missing,
         risks_or_concerns=_risks(candidate, missing),
         limitations=_analysis_limitations(candidate),
-        signal_summary=_signal_summary(candidate),
-        suggested_next_action=_next_action(overall),
+        signal_summary=_fit_summary(candidate, overall, requirement_assessments),
+        suggested_next_action=_next_action(overall, requirement_assessments),
         interview_questions=_questions(job, candidate, missing, matched_requirements),
     )
     return candidate.model_copy(update={"analysis": analysis})
@@ -793,6 +850,146 @@ def _signal_score(candidate: CandidateApplication) -> int:
     return max(0, min(100, score))
 
 
+def _soft_keyword_match(keyword: str, resume: str) -> bool:
+    tokens = [token for token in re.split(r"[^a-z0-9+#.]+", keyword.casefold()) if len(token) >= 4]
+    return bool(tokens) and any(token in resume for token in tokens)
+
+
+def _requirement_match_strength(requirement: JobRequirement, resume_text: str) -> float:
+    resume = resume_text.casefold()
+    keywords = _meaningful_keywords(requirement.keywords)
+    if not keywords:
+        return 0
+    phrase_hits = [
+        keyword
+        for keyword in keywords
+        if " " in keyword and keyword.casefold() in resume
+    ]
+    token_hits = [
+        keyword
+        for keyword in keywords
+        if " " not in keyword and re.search(rf"\b{re.escape(keyword.casefold())}\b", resume)
+    ]
+    if phrase_hits:
+        return 1
+    if len(token_hits) >= min(2, len(keywords)):
+        return 1
+    if len(token_hits) == 1:
+        return 0.5
+    return 0
+
+
+def _meaningful_keywords(keywords: list[str]) -> list[str]:
+    ignored = {
+        "our",
+        "ideal",
+        "will",
+        "with",
+        "and",
+        "the",
+        "for",
+        "you",
+        "your",
+        "this",
+        "that",
+        "from",
+        "into",
+        "experience",
+        "manager",
+        "manage",
+        "develop",
+        "increase",
+        "evaluate",
+        "optimize",
+        "analyze",
+        "oversee",
+        "understand",
+        "preparing",
+    }
+    result: list[str] = []
+    for keyword in keywords:
+        normalized = keyword.strip(" .,:;()[]")
+        if not normalized:
+            continue
+        if " " not in normalized and normalized.casefold() in ignored:
+            continue
+        if normalized.casefold() not in [item.casefold() for item in result]:
+            result.append(normalized)
+    return result
+
+
+def _normalized_requirement_name(label: str) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9+#.]+", " ", label.casefold())).strip()
+
+
+def _requirement_category(label: str):
+    lowered = label.casefold()
+    if any(token in lowered for token in ("degree", "certification", "certified", "bachelor", "master")):
+        return "education_or_certification"
+    if any(token in lowered for token in ("years", "senior", "manager", "lead")):
+        return "seniority"
+    if any(token in lowered for token in ("communication", "collaboration", "stakeholder", "leadership")):
+        return "soft_skill"
+    if any(token in lowered for token in ("software", "python", "java", "sql", "aws", "crm", "analytics", "seo", "campaign")):
+        return "technical_skill"
+    return "responsibility"
+
+
+def _experience_score(resume_text: str, job_text: str) -> int:
+    resume = resume_text.casefold()
+    years = [int(value) for value in re.findall(r"(\d+)\+?\s+years?", resume)]
+    if years:
+        max_years = max(years)
+        if max_years >= 8:
+            return 92
+        if max_years >= 5:
+            return 78
+        if max_years >= 3:
+            return 66
+    if any(token in resume for token in ("lead", "manager", "senior", "owned", "managed", "strategy")):
+        return 72
+    if len(resume_text.strip()) >= 800:
+        return 64
+    return 52
+
+
+def _role_alignment_score(
+    job: BambooHRJob,
+    resume_text: str,
+    assessments: list[RequirementAssessment],
+) -> int:
+    if not assessments:
+        return 55
+    weighted = 0
+    total = 0
+    for assessment in assessments:
+        weight = 2 if assessment.importance == "required" else 1
+        total += weight
+        if assessment.status == "matched":
+            weighted += 100 * weight
+        elif assessment.status == "partial":
+            weighted += 58 * weight
+    score = round(weighted / max(1, total))
+    title_tokens = [
+        token
+        for token in re.split(r"[^a-z0-9+#.]+", job.title.casefold())
+        if len(token) >= 4
+    ]
+    if title_tokens and any(token in resume_text.casefold() for token in title_tokens):
+        score = min(100, score + 8)
+    return score
+
+
+def _education_score(resume_text: str, job_text: str) -> int:
+    job = job_text.casefold()
+    if not any(token in job for token in ("degree", "bachelor", "master", "mba", "certification", "certified")):
+        return 100
+    resume = resume_text.casefold()
+    if any(token in resume for token in ("degree", "bachelor", "master", "mba", "certification", "certified", "university")):
+        return 86
+    return 48
+
+
 def _band(score: int):
     if score >= 85:
         return "strong"
@@ -810,20 +1007,30 @@ def _risks(candidate: CandidateApplication, missing: list[str]) -> list[str]:
     return risks or ["No major concern found in available BambooHR signals."]
 
 
-def _signal_summary(candidate: CandidateApplication) -> str:
-    if not candidate.signals:
-        return "No assessment, interview, rating, or comment signals are available yet."
-    return " ".join(f"{signal.label}: {signal.value}." for signal in candidate.signals)
+def _fit_summary(
+    candidate: CandidateApplication,
+    score: int,
+    assessments: list[RequirementAssessment],
+) -> str:
+    matched = [item for item in assessments if item.status == "matched"]
+    missing = [item for item in assessments if item.status in {"missing", "partial"}]
+    return (
+        f"{candidate.candidate_name} scores {score} based on parsed resume evidence. "
+        f"{len(matched)} requirements are clearly supported and {len(missing)} need confirmation."
+    )
 
 
-def _next_action(score: int) -> str:
+def _next_action(score: int, assessments: list[RequirementAssessment] | None = None) -> str:
+    gaps = [item.name for item in assessments or [] if item.status in {"missing", "partial"}]
     if score >= 85:
-        return "Advance to hiring manager review and keep the status recommendation as a draft until HR confirms."
+        return "Advance to hiring manager review. Use the draft comment to record the strongest matched evidence before changing anything in BambooHR."
     if score >= 72:
-        return "Schedule a focused follow-up interview around the missing requirements."
+        target = gaps[0].lower() if gaps else "the remaining unclear requirement"
+        return f"Schedule a focused follow-up interview to confirm {target}."
     if score >= 58:
-        return "Keep in review and ask for targeted evidence before moving forward."
-    return "Do not advance without additional evidence from HR-confirmed screening."
+        target = gaps[0].lower() if gaps else "core job fit"
+        return f"Keep in review and ask for direct evidence of {target} before moving forward."
+    return "Do not advance until HR confirms stronger resume or screening evidence for the core requirements."
 
 
 def _sentences(text: str) -> list[str]:
@@ -844,7 +1051,11 @@ def _clip_text(text: str, limit: int = 150) -> str:
 
 
 def _evidence_excerpt(text: str, keywords: list[str], *, fallback: str = "") -> str:
-    lowered_keywords = [keyword.casefold() for keyword in keywords if keyword.strip()]
+    lowered_keywords = [
+        keyword.casefold()
+        for keyword in sorted(keywords, key=lambda value: (len(value.split()), len(value)), reverse=True)
+        if keyword.strip()
+    ]
     for sentence in _sentences(text):
         sentence_lower = sentence.casefold()
         if any(keyword in sentence_lower for keyword in lowered_keywords):
@@ -859,45 +1070,23 @@ def _questions(
     matched_requirements: list[tuple[JobRequirement, str]],
 ) -> list[str]:
     questions: list[str] = []
-    first_match = next(
-        ((requirement, excerpt) for requirement, excerpt in matched_requirements if excerpt),
-        None,
-    )
-
-    if missing and first_match:
-        requirement, excerpt = first_match
-        questions.append(
-            f"Your CV shows {requirement.label.lower()} through \"{excerpt}\". "
-            f"How would you connect that experience to the missing or unclear {missing[0].lower()} requirement?"
-        )
-    elif first_match:
-        requirement, excerpt = first_match
-        questions.append(
-            f"Your CV mentions \"{excerpt}\" for {requirement.label.lower()}. "
-            "What was your direct ownership, scale, and measurable outcome?"
-        )
-
-    for item in missing[:2]:
-        questions.append(
-            f"The CV/application text does not show direct evidence for {item.lower()}. "
-            "What specific project, tool, certification, or outcome can you cite?"
-        )
-
     for requirement, excerpt in matched_requirements[:2]:
         if excerpt:
             questions.append(
-                f"You mention \"{excerpt}\". Which parts did you personally own, and what changed because of your work?"
+                f"Can you walk through one recent example that proves {requirement.label.lower()}, including your ownership and measurable result?"
             )
 
-    if candidate.resume_parse_status != "parsed":
+    for item in missing[:3]:
         questions.append(
-            "We do not have parsed resume attachment text for this candidate yet. "
-            f"Which CV section or BambooHR attachment should we use to verify fit for {job.title}?"
+            f"What specific experience can you share that proves {item.lower()} for this {job.title} role?"
         )
+
+    if candidate.resume_parse_status != "parsed":
+        questions.append("Can you confirm which uploaded resume or application answer best represents the candidate's current experience?")
 
     if not questions:
         questions.append(
-            f"Which recent example from your CV best proves readiness for {job.title}, and what result did it produce?"
+            f"Which recent project best proves readiness for {job.title}, and what outcome did it produce?"
         )
 
     deduped: list[str] = []
@@ -944,6 +1133,25 @@ class BambooHRClient:
             response = await client.get(path_or_url)
             response.raise_for_status()
             return response.content, response.headers.get("content-type", "")
+
+    async def public_job_detail(self, job_id: int) -> dict[str, Any]:
+        if not job_id:
+            return {}
+        url = f"{self.base_url}/careers/{job_id}/detail"
+        async with httpx.AsyncClient(
+            headers={"Accept": "application/json"},
+            timeout=httpx.Timeout(12.0, connect=5.0),
+            trust_env=False,
+        ) as client:
+            try:
+                response = await client.get(url)
+                response.raise_for_status()
+                payload = response.json()
+            except (httpx.HTTPError, ValueError):
+                return {}
+        result = payload.get("result") if isinstance(payload, dict) else {}
+        job_opening = result.get("jobOpening") if isinstance(result, dict) else {}
+        return job_opening if isinstance(job_opening, dict) else {}
 
     async def resume_text_from_application(
         self, detail: dict[str, Any], applicant: dict[str, Any]
@@ -1020,6 +1228,15 @@ def _dt(value: Any) -> datetime:
 
 def _strip_markup(value: str) -> str:
     return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", value)).strip()
+
+
+def _html_to_text(value: Any) -> str:
+    if not isinstance(value, str) or not value.strip():
+        return ""
+    soup = BeautifulSoup(value, "html.parser")
+    text = soup.get_text("\n")
+    lines = [re.sub(r"\s+", " ", line).strip() for line in text.splitlines()]
+    return "\n".join(line for line in lines if line)
 
 
 def _plain_text(value: Any) -> str:
@@ -1159,20 +1376,25 @@ def _docx_text(content: bytes) -> str:
     return _strip_markup(" ".join(chunks))
 
 
-def _job_from_bamboohr(item: dict[str, Any]) -> BambooHRJob:
+def _job_from_bamboohr(
+    item: dict[str, Any], public_detail: dict[str, Any] | None = None
+) -> BambooHRJob:
+    public_detail = public_detail or {}
     job_id = int(item.get("id") or 0)
-    title = _label(item.get("title"), "Untitled BambooHR job")
-    department = _label(item.get("department"), "Hiring")
-    location = _label(item.get("location"), "Remote or unspecified")
-    status = _label(item.get("status"), "Open")
+    title = _label(item.get("title"), _plain_text(public_detail.get("jobOpeningName")) or "Untitled BambooHR job")
+    department = _label(item.get("department"), _plain_text(public_detail.get("departmentLabel")) or "Hiring")
+    location = _label(item.get("location"), _plain_text(public_detail.get("location")) or "Remote or unspecified")
+    status = _label(item.get("status"), _plain_text(public_detail.get("jobOpeningStatus")) or "Open")
     lead = item.get("hiringLead") if isinstance(item.get("hiringLead"), dict) else {}
     hiring_lead = " ".join(part for part in [lead.get("firstName"), lead.get("lastName")] if part) or "Unassigned"
-    description = _first_text(
+    public_description = _html_to_text(public_detail.get("description"))
+    job_description = public_description or _first_text(
         item.get("description"),
         item.get("jobDescription"),
         item.get("postingDescription"),
         item.get("descriptionHtml"),
-    ) or f"{title} in {department}. BambooHR status: {status}. Location: {location}."
+    )
+    description = job_description or f"{title} in {department}. BambooHR status: {status}. Location: {location}."
     return BambooHRJob(
         id=f"bamboohr-job-{job_id}",
         bamboo_job_id=job_id,
@@ -1185,7 +1407,8 @@ def _job_from_bamboohr(item: dict[str, Any]) -> BambooHRJob:
         candidate_count=int(item.get("totalApplicantsCount") or 0),
         new_candidate_count=int(item.get("newApplicantsCount") or 0),
         description=description,
-        requirements=_requirements_from_text(title, department, location, description),
+        posting_url=str(public_detail.get("jobOpeningShareUrl") or item.get("postingUrl") or ""),
+        requirements=_requirements_from_text(title, job_description),
     )
 
 
@@ -1266,6 +1489,12 @@ def _candidate_from_bamboohr(
     first = str(applicant.get("firstName") or "")
     last = str(applicant.get("lastName") or "")
     name = " ".join(part for part in [first, last] if part) or f"Candidate {summary.get('id')}"
+    address = applicant.get("address") if isinstance(applicant.get("address"), dict) else {}
+    location = _compact_join(
+        address.get("city"),
+        address.get("state") or address.get("stateText") or address.get("stateAbbrev"),
+        address.get("country"),
+    )
     comparison_text = comparison_text or _candidate_comparison_text(detail, applicant)
     comment_count = int(detail.get("commentCount") or 0)
     email_count = int(detail.get("emailCount") or 0)
@@ -1278,6 +1507,8 @@ def _candidate_from_bamboohr(
         job_id=job.id,
         candidate_name=name,
         email=str(applicant.get("email") or ""),
+        phone=str(applicant.get("phoneNumber") or ""),
+        location=location,
         source=str(applicant.get("source") or "BambooHR"),
         status=current_status,
         rating=detail.get("rating") or summary.get("rating"),
@@ -1295,10 +1526,207 @@ def _candidate_from_bamboohr(
 
 
 def _requirements_from_text(*parts: str) -> list[JobRequirement]:
-    text = " ".join(parts).casefold()
-    keywords = [word.strip(".,:;()[]") for word in text.split() if len(word.strip(".,:;()[]")) > 4]
-    return [
-        JobRequirement(label="Relevant role experience", keywords=keywords[:8] or ["experience"]),
-        JobRequirement(label="Evidence in BambooHR application answers", keywords=["experience", "project", "managed", "built", "led"]),
-        JobRequirement(label="Hiring-stage signal strength", keywords=["interview", "assessment", "scorecard", "comment"], importance="preferred"),
+    title = _strip_markup(parts[0] if parts else "")
+    description = str(parts[-1] if parts else "")
+    structured = _requirements_from_description(description)
+    if structured:
+        return structured
+    description = _strip_markup(description)
+    text = f"{title} {description}".casefold()
+    ignored = {
+        "bamboohr",
+        "status",
+        "location",
+        "remote",
+        "unspecified",
+        "france",
+        "provence",
+        "marseille",
+        "lahore",
+        "pakistan",
+        "hiring",
+        "manager",
+        "candidate",
+        "application",
+        "experience",
+        "open",
+        "filled",
+        "draft",
+        "hold",
+    }
+    title_tokens = [
+        token
+        for token in re.split(r"[^a-z0-9+#.]+", title.casefold())
+        if len(token) >= 4 and token not in ignored
     ]
+    description_tokens = [
+        token
+        for token in re.split(r"[^a-z0-9+#.]+", text)
+        if len(token) >= 5 and token not in ignored
+    ]
+    requirements: list[JobRequirement] = []
+
+    for token in title_tokens[:3]:
+        requirements.append(
+            JobRequirement(
+                label=f"{token.title()} role experience",
+                keywords=[token, token.rstrip("s")],
+            )
+        )
+
+    if "manager" in title.casefold() or "lead" in title.casefold():
+        requirements.append(
+            JobRequirement(
+                label="Leadership or ownership experience",
+                keywords=["managed", "manager", "led", "lead", "owned", "ownership"],
+            )
+        )
+
+    for token in description_tokens:
+        if token not in title_tokens and len(requirements) < 6:
+            requirements.append(
+                JobRequirement(
+                    label=f"{token.title()} experience",
+                    keywords=[token, token.rstrip("s")],
+                    importance="preferred",
+                )
+            )
+
+    if not requirements:
+        requirements.append(
+            JobRequirement(
+                label=f"{title or 'Role'} experience",
+                keywords=title_tokens or ["experience"],
+            )
+        )
+
+    deduped: list[JobRequirement] = []
+    seen: set[str] = set()
+    for requirement in requirements:
+        key = requirement.label.casefold()
+        if key not in seen:
+            seen.add(key)
+            deduped.append(requirement)
+    return deduped[:6]
+
+
+def _requirements_from_description(description: str) -> list[JobRequirement]:
+    lines = [line.strip(" -*•\t") for line in description.splitlines() if line.strip(" -*•\t")]
+    if not lines:
+        return []
+
+    section = ""
+    required_lines: list[tuple[str, str]] = []
+    preferred_lines: list[tuple[str, str]] = []
+    stop_markers = (
+        "what you'll love",
+        "benefits",
+        "about us",
+        "company culture",
+        "equal opportunity",
+    )
+    wanted_markers = (
+        "responsibilities",
+        "what you'll do",
+        "what you need",
+        "minimum qualifications",
+        "qualifications",
+        "requirements",
+    )
+    for line in lines:
+        lowered = line.casefold().rstrip(":")
+        if any(marker in lowered for marker in wanted_markers):
+            section = lowered
+            continue
+        if section and any(marker in lowered for marker in stop_markers):
+            section = ""
+            continue
+        if section and _looks_like_requirement_line(line):
+            importance = "required" if any(token in section for token in ("need", "minimum", "qualification", "requirement")) else "preferred"
+            if importance == "required":
+                required_lines.append((line, importance))
+            else:
+                preferred_lines.append((line, importance))
+
+    requirements: list[JobRequirement] = []
+    for line, importance in [*required_lines[:4], *preferred_lines[:6]]:
+        keywords = _requirement_keywords(line)
+        if keywords:
+            requirements.append(
+                JobRequirement(label=_clip_requirement_label(line), keywords=keywords, importance=importance)
+            )
+    return requirements[:8]
+
+
+def _looks_like_requirement_line(line: str) -> bool:
+    lowered = line.casefold()
+    if len(line) < 8 or len(line) > 220:
+        return False
+    if any(token in lowered for token in ("our ideal", "integral contributor", "you'll be working", "if you get")):
+        return False
+    if lowered.endswith(".") and len(line.split()) > 18:
+        return False
+    return any(
+        token in lowered
+        for token in (
+            "experience",
+            "proficient",
+            "manage",
+            "analyze",
+            "develop",
+            "oversee",
+            "understand",
+            "increase",
+            "strategy",
+            "marketing",
+            "sales",
+            "seo",
+            "salesforce",
+            "marketo",
+            "budget",
+            "brand",
+            "campaign",
+            "team",
+        )
+    )
+
+
+def _requirement_keywords(line: str) -> list[str]:
+    stop = {
+        "with",
+        "and",
+        "the",
+        "for",
+        "your",
+        "you",
+        "will",
+        "have",
+        "need",
+        "years",
+        "experience",
+        "proficient",
+        "our",
+        "ideal",
+        "integral",
+        "contributor",
+        "company",
+    }
+    phrases = re.findall(r"[A-Z][A-Za-z0-9+#.]+(?:\s+[A-Z][A-Za-z0-9+#.]+)*", line)
+    tokens = [
+        token
+        for token in re.split(r"[^A-Za-z0-9+#.]+", line)
+        if len(token) >= 4 and token.casefold() not in stop
+    ]
+    keywords: list[str] = []
+    for value in [*phrases, *tokens]:
+        normalized = value.strip(" .,:;()[]")
+        if normalized and normalized.casefold() not in [item.casefold() for item in keywords]:
+            keywords.append(normalized)
+    return keywords[:10]
+
+
+def _clip_requirement_label(line: str) -> str:
+    line = re.sub(r"\s+", " ", line).strip(" .")
+    if len(line) <= 120:
+        return line
+    return f"{line[:117].rsplit(' ', 1)[0]}..."
