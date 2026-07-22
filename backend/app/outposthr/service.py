@@ -2,8 +2,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import html
+import json
+import os
 from io import BytesIO
+from pathlib import Path
 import re
+import shutil
+import subprocess
+from tempfile import TemporaryDirectory
 from typing import Any
 from uuid import uuid4
 import zipfile
@@ -48,6 +55,18 @@ BAMBOOHR_ATS_ENDPOINTS = [
         method="GET",
         path="/api/v1/applicant_tracking/applications?jobId={jobId}",
         scope="hiring:applications",
+    ),
+    BambooHREndpoint(
+        purpose="Fetch full application detail, including resumeFileId and attachments.",
+        method="GET",
+        path="/api/v1/applicant_tracking/applications/{applicationId}",
+        scope="hiring:applications",
+    ),
+    BambooHREndpoint(
+        purpose="Download the resume file referenced by BambooHR application detail.",
+        method="GET",
+        path="/api/v1/files/{resumeFileId}",
+        scope="company_file",
     ),
     BambooHREndpoint(
         purpose="Fetch company applicant statuses for recommendations.",
@@ -211,6 +230,9 @@ DEMO_CANDIDATES = [
 
 
 WRITEBACKS: list[DraftWritebackRecord] = []
+CACHE_DIR = Path(__file__).resolve().parents[2] / ".outposthr-cache"
+CANDIDATE_CACHE_FILE = CACHE_DIR / "ranked-candidates.json"
+RESUME_CACHE_DIR = CACHE_DIR / "resumes"
 
 
 async def workspace(settings: Settings | None = None) -> OutpostHRWorkspace:
@@ -233,13 +255,14 @@ def demo_workspace() -> OutpostHRWorkspace:
 
 async def bamboohr_workspace(settings: Settings) -> OutpostHRWorkspace:
     jobs = await bamboohr_jobs(settings)
+    cached_candidates = _read_candidate_cache()
 
     return OutpostHRWorkspace(
         integration_mode="bamboohr",
         design_principle="Enhance BambooHR Hiring in place; do not ask HR to manage a separate daily dashboard.",
         bamboohr_endpoints=BAMBOOHR_ATS_ENDPOINTS,
         jobs=jobs,
-        candidates=[],
+        candidates=_rank_candidates(cached_candidates),
         writebacks=WRITEBACKS,
     )
 
@@ -274,13 +297,16 @@ def candidates_for_job(job_id: str) -> list[CandidateApplication]:
 
 
 async def candidates_for_job_for_settings(
-    job_id: str, settings: Settings | None = None
+    job_id: str, settings: Settings | None = None, *, force_refresh: bool = False
 ) -> tuple[BambooHRJob, list[CandidateApplication]]:
     if settings and settings.outposthr_integration_mode == "bamboohr":
         jobs = await bamboohr_jobs(settings)
         job = next((item for item in jobs if item.id == job_id), None)
         if not job:
             raise KeyError(job_id)
+        cached = [candidate for candidate in _read_candidate_cache() if candidate.job_id == job_id]
+        if cached and not force_refresh:
+            return job, _rank_candidates(cached)
         return job, await bamboohr_candidates_for_job(settings, job)
 
     job = get_job(job_id)
@@ -321,7 +347,9 @@ async def bamboohr_candidates_for_job(
                 job,
             )
         )
-    return _rank_candidates(applications)
+    ranked = _rank_candidates(applications)
+    _write_job_candidate_cache(job.id, ranked)
+    return ranked
 
 
 def get_job(job_id: str) -> BambooHRJob:
@@ -347,7 +375,9 @@ def score_job(job_id: str):
 
 async def score_job_for_settings(job_id: str, settings: Settings | None = None):
     if settings and settings.outposthr_integration_mode == "bamboohr":
-        job, candidates = await candidates_for_job_for_settings(job_id, settings)
+        job, candidates = await candidates_for_job_for_settings(
+            job_id, settings, force_refresh=True
+        )
         return {
             "scoreRun": ScoreRun(
                 id=f"run-{uuid4().hex[:12]}",
@@ -359,6 +389,30 @@ async def score_job_for_settings(job_id: str, settings: Settings | None = None):
             "candidates": candidates,
         }
     return score_job(job_id)
+
+
+async def resume_file_for_application(
+    application_id: str, settings: Settings | None = None
+) -> tuple[bytes, str, str]:
+    numeric_id = _numeric_application_id(application_id)
+    cached = _read_resume_cache(numeric_id)
+    if cached:
+        return _pdf_resume_preview(numeric_id, *cached)
+
+    if not settings or settings.outposthr_integration_mode != "bamboohr":
+        raise KeyError(application_id)
+
+    client = BambooHRClient(settings)
+    detail = await client.get(f"/api/v1/applicant_tracking/applications/{numeric_id}")
+    applicant = _applicant_from_bamboohr({}, detail)
+    for reference in _resume_download_references(detail, applicant):
+        content, content_type = await client.get_bytes(reference)
+        if not content:
+            continue
+        filename = _resume_filename(reference, content_type)
+        _write_resume_cache(numeric_id, content, content_type, filename)
+        return _pdf_resume_preview(numeric_id, content, content_type, filename)
+    raise KeyError(application_id)
 
 
 def score_candidate(candidate: CandidateApplication, job: BambooHRJob) -> CandidateApplication:
@@ -443,6 +497,257 @@ def draft_writeback(request: DraftWritebackRequest) -> DraftWritebackRecord:
     record = DraftWritebackRecord(id=f"draft-{uuid4().hex[:12]}", **request.model_dump())
     WRITEBACKS.insert(0, record)
     return record
+
+
+def _read_candidate_cache() -> list[CandidateApplication]:
+    if not CANDIDATE_CACHE_FILE.exists():
+        return []
+    try:
+        payload = json.loads(CANDIDATE_CACHE_FILE.read_text())
+    except (OSError, json.JSONDecodeError):
+        return []
+    if not isinstance(payload, list):
+        return []
+    candidates: list[CandidateApplication] = []
+    for item in payload:
+        try:
+            candidates.append(CandidateApplication.model_validate(item))
+        except Exception:
+            continue
+    return candidates
+
+
+def _write_job_candidate_cache(
+    job_id: str, candidates: list[CandidateApplication]
+) -> None:
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    existing = [candidate for candidate in _read_candidate_cache() if candidate.job_id != job_id]
+    merged = [*existing, *candidates]
+    CANDIDATE_CACHE_FILE.write_text(
+        json.dumps([candidate.model_dump(mode="json") for candidate in merged], indent=2)
+    )
+
+
+def _numeric_application_id(application_id: str) -> int:
+    if application_id.isdigit():
+        return int(application_id)
+    match = re.search(r"(\d+)$", application_id)
+    if not match:
+        raise KeyError(application_id)
+    return int(match.group(1))
+
+
+def _resume_cache_paths(application_id: int) -> tuple[Path, Path]:
+    return (
+        RESUME_CACHE_DIR / f"{application_id}.bin",
+        RESUME_CACHE_DIR / f"{application_id}.json",
+    )
+
+
+def _resume_preview_cache_paths(application_id: int) -> tuple[Path, Path]:
+    return (
+        RESUME_CACHE_DIR / f"{application_id}.preview.pdf",
+        RESUME_CACHE_DIR / f"{application_id}.preview.json",
+    )
+
+
+def _read_resume_cache(application_id: int) -> tuple[bytes, str, str] | None:
+    file_path, meta_path = _resume_cache_paths(application_id)
+    if not file_path.exists() or not meta_path.exists():
+        return None
+    try:
+        metadata = json.loads(meta_path.read_text())
+        return (
+            file_path.read_bytes(),
+            str(metadata.get("contentType") or "application/octet-stream"),
+            str(metadata.get("filename") or "resume.pdf"),
+        )
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _write_resume_cache(
+    application_id: int, content: bytes, content_type: str, filename: str
+) -> None:
+    RESUME_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    file_path, meta_path = _resume_cache_paths(application_id)
+    file_path.write_bytes(content)
+    meta_path.write_text(
+        json.dumps(
+            {
+                "contentType": content_type or "application/octet-stream",
+                "filename": filename,
+                "cachedAt": datetime.now(timezone.utc).isoformat(),
+            },
+            indent=2,
+        )
+    )
+
+
+def _pdf_resume_preview(
+    application_id: int, content: bytes, content_type: str, filename: str
+) -> tuple[bytes, str, str]:
+    normalized_type = content_type.partition(";")[0].strip().casefold()
+    if normalized_type == "application/pdf" or content.startswith(b"%PDF"):
+        return content, content_type or "application/pdf", filename
+
+    preview_path, meta_path = _resume_preview_cache_paths(application_id)
+    if preview_path.exists() and meta_path.exists():
+        try:
+            metadata = json.loads(meta_path.read_text())
+            if metadata.get("previewEngine") in {"libreoffice", "raw-pdf"}:
+                return (
+                    preview_path.read_bytes(),
+                    "application/pdf",
+                    str(metadata.get("filename") or "resume-preview.pdf"),
+                )
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    converted_pdf = _office_document_to_pdf_preview(content, filename)
+    if converted_pdf:
+        preview_pdf = converted_pdf
+        preview_engine = "libreoffice"
+    else:
+        text = _resume_text_from_bytes(content, content_type)
+        if not text:
+            text = (
+                "OutpostHR downloaded this BambooHR resume attachment, but the file "
+                "type could not be converted into readable preview text."
+            )
+
+        preview_pdf = _text_to_pdf_preview(text, filename)
+        preview_engine = "text"
+    preview_filename = f"{Path(filename).stem or 'resume'}-preview.pdf"
+    RESUME_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    preview_path.write_bytes(preview_pdf)
+    meta_path.write_text(
+        json.dumps(
+            {
+                "filename": preview_filename,
+                "sourceFilename": filename,
+                "previewEngine": preview_engine,
+                "cachedAt": datetime.now(timezone.utc).isoformat(),
+            },
+            indent=2,
+        )
+    )
+    return preview_pdf, "application/pdf", preview_filename
+
+
+def _office_document_to_pdf_preview(content: bytes, filename: str) -> bytes | None:
+    converter = shutil.which("libreoffice") or shutil.which("soffice") or shutil.which("lowriter")
+    if not converter:
+        return None
+
+    suffix = Path(filename).suffix.lower()
+    if suffix not in {".doc", ".docx", ".odt", ".rtf"}:
+        suffix = ".docx" if content.startswith(b"PK") else suffix
+    if suffix not in {".doc", ".docx", ".odt", ".rtf"}:
+        return None
+
+    try:
+        with TemporaryDirectory(prefix="outposthr-resume-office-") as directory:
+            root = Path(directory)
+            profile = root / "lo-profile"
+            runtime = root / "lo-runtime"
+            runtime.mkdir()
+            source_path = root / f"resume{suffix}"
+            source_path.write_bytes(content)
+            completed = subprocess.run(
+                [
+                    converter,
+                    "--headless",
+                    f"-env:UserInstallation=file://{profile}",
+                    "--convert-to",
+                    "pdf",
+                    "--outdir",
+                    str(root),
+                    str(source_path),
+                ],
+                check=False,
+                capture_output=True,
+                env={
+                    **dict(os.environ),
+                    "HOME": str(profile),
+                    "XDG_CONFIG_HOME": str(profile / "config"),
+                    "XDG_CACHE_HOME": str(profile / "cache"),
+                    "XDG_RUNTIME_DIR": str(runtime),
+                },
+                timeout=20,
+            )
+            output_path = source_path.with_suffix(".pdf")
+            if completed.returncode != 0 or not output_path.exists():
+                return None
+            pdf = output_path.read_bytes()
+            if pdf.startswith(b"%PDF"):
+                return pdf
+    except Exception:
+        return None
+    return None
+
+
+def _text_to_pdf_preview(text: str, source_filename: str) -> bytes:
+    from reportlab.lib.pagesizes import letter
+    from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+    from reportlab.lib.units import inch
+    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer
+
+    buffer = BytesIO()
+    document = SimpleDocTemplate(
+        buffer,
+        pagesize=letter,
+        leftMargin=0.62 * inch,
+        rightMargin=0.62 * inch,
+        topMargin=0.58 * inch,
+        bottomMargin=0.58 * inch,
+        title="OutpostHR resume preview",
+    )
+    styles = getSampleStyleSheet()
+    title_style = ParagraphStyle(
+        "OutpostHRTitle",
+        parent=styles["Heading2"],
+        fontName="Helvetica-Bold",
+        fontSize=13,
+        leading=16,
+        spaceAfter=8,
+    )
+    body_style = ParagraphStyle(
+        "OutpostHRBody",
+        parent=styles["BodyText"],
+        fontName="Helvetica",
+        fontSize=8.8,
+        leading=12.5,
+        spaceAfter=5,
+    )
+    story = [
+        Paragraph(f"Resume preview: {html.escape(source_filename)}", title_style),
+        Spacer(1, 5),
+    ]
+    paragraphs = [chunk.strip() for chunk in re.split(r"\n{2,}", text.strip()) if chunk.strip()]
+    if not paragraphs:
+        paragraphs = [text.strip()]
+    for chunk in paragraphs[:80]:
+        story.append(Paragraph(html.escape(chunk).replace("\n", "<br/>"), body_style))
+    document.build(story)
+    pdf = buffer.getvalue()
+    if not pdf.startswith(b"%PDF"):
+        raise RuntimeError("Could not generate resume PDF preview.")
+    return pdf
+
+
+def _resume_filename(reference: str, content_type: str) -> str:
+    name = reference.split("?", 1)[0].rstrip("/").rsplit("/", 1)[-1]
+    if name and "." in name:
+        return name
+    normalized_type = content_type.partition(";")[0].strip().casefold()
+    if normalized_type == "application/pdf":
+        return "resume.pdf"
+    if normalized_type == "text/plain":
+        return "resume.txt"
+    if normalized_type == "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
+        return "resume.docx"
+    return "resume"
 
 
 def _comparison_evidence_label(candidate: CandidateApplication) -> str:
@@ -653,9 +958,17 @@ class BambooHRClient:
             )
 
         errors: list[str] = []
+        application_id = _numeric_application_id(str(detail.get("id") or "0"))
         for reference in references:
             try:
                 content, content_type = await self.get_bytes(reference)
+                if content:
+                    _write_resume_cache(
+                        application_id,
+                        content,
+                        content_type,
+                        _resume_filename(reference, content_type),
+                    )
                 text = _resume_text_from_bytes(content, content_type)
             except Exception as exc:
                 errors.append(exc.__class__.__name__)
@@ -786,6 +1099,9 @@ def _resume_download_references(*payloads: dict[str, Any]) -> list[str]:
                 walk(item, resume_context=resume_context)
 
     for payload in payloads:
+        resume_file_id = payload.get("resumeFileId") or payload.get("resume_file_id")
+        if resume_file_id:
+            references.append(f"/api/v1/files/{resume_file_id}")
         walk(payload)
 
     deduped: list[str] = []
