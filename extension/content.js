@@ -730,8 +730,10 @@
     ensureRankButton();
     removeRankedCandidatesPanels();
     if (isBambooCandidateTableVisible()) {
+      annotateBambooCandidateColumns();
       annotateBambooCandidateRows();
     } else {
+      clearBambooCandidateColumnLayout();
       clearBambooCandidateAnnotations();
     }
   }
@@ -1247,9 +1249,6 @@
   }
 
   function findOutpostSettingsPlacement() {
-    const topToolbar = findTopJobActionToolbar();
-    if (topToolbar) return topToolbar;
-
     return fixedPlacementNearTopActions("settings-fixed") || fallbackOutpostControlPlacement("settings-fixed");
   }
 
@@ -1579,6 +1578,103 @@
 
   function weightsStorageKey(jobId) {
     return `outposthr:bamboo:weights:${jobId}`;
+  }
+
+  function annotateBambooCandidateColumns() {
+    clearBambooCandidateColumnLayout();
+    const placement = lastEmailColumnPlacement();
+    if (!placement) return;
+    applyLastEmailColumnLayout(placement.headerRow, placement.index, true);
+    for (const link of candidateLinksOnPage()) {
+      const row = bambooCandidateRowElement(link);
+      if (row) applyLastEmailColumnLayout(row, placement.index, false);
+    }
+  }
+
+  function lastEmailColumnPlacement() {
+    const label = visibleElements("div,span,th,td")
+      .filter((element) => !root.contains(element))
+      .find((element) => cleanText(element.textContent) === "Last Email");
+    if (!label) return null;
+
+    let row = label.parentElement;
+    let headerRow = null;
+    while (row && row !== document.body && !root.contains(row)) {
+      const text = cleanText(row.innerText || row.textContent || "");
+      const rect = row.getBoundingClientRect();
+      if (
+        /\bCandidate Info\b/i.test(text) &&
+        /\bStatus\b/i.test(text) &&
+        /\bRating\b/i.test(text) &&
+        /\bApplied\b/i.test(text) &&
+        /\bLast Email\b/i.test(text) &&
+        rect.width >= 640 &&
+        rect.height > 20 &&
+        rect.height <= 120
+      ) {
+        headerRow = row;
+        break;
+      }
+      row = row.parentElement;
+    }
+    if (!headerRow) return null;
+
+    const headerCell = directChildWithin(headerRow, label) || label;
+    const cells = columnChildren(headerRow);
+    const index = cells.indexOf(headerCell);
+    if (index < 0) return null;
+    return { headerRow, index };
+  }
+
+  function applyLastEmailColumnLayout(row, index, isHeader) {
+    const cells = columnChildren(row);
+    const cell = cells[index];
+    if (!cell) return;
+    row.classList.add("oph-bamboo-candidate-layout-row");
+    cell.classList.add(isHeader ? "oph-bamboo-last-email-header" : "oph-bamboo-last-email-cell");
+    tightenGridColumn(row, index);
+  }
+
+  function columnChildren(row) {
+    return [...row.children]
+      .filter((child) => {
+        if (child.classList.contains("oph-bamboo-row-actions")) return false;
+        if (child.classList.contains("oph-bamboo-candidate-detail")) return false;
+        const rect = child.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+      })
+      .sort((left, right) => left.getBoundingClientRect().left - right.getBoundingClientRect().left);
+  }
+
+  function tightenGridColumn(row, index) {
+    const style = getComputedStyle(row);
+    if (!style.display.includes("grid")) return;
+    const template = style.gridTemplateColumns;
+    if (!template || template === "none") return;
+    const columns = template.split(/\s+/).filter(Boolean);
+    if (index < 0 || index >= columns.length) return;
+    if (!row.dataset.ophOriginalGridTemplateColumns) {
+      row.dataset.ophOriginalGridTemplateColumns = row.style.gridTemplateColumns || "__unset__";
+    }
+    columns[index] = "minmax(120px, 190px)";
+    row.style.gridTemplateColumns = columns.join(" ");
+  }
+
+  function clearBambooCandidateColumnLayout() {
+    document.querySelectorAll(".oph-bamboo-last-email-header, .oph-bamboo-last-email-cell").forEach((element) => {
+      element.classList.remove("oph-bamboo-last-email-header", "oph-bamboo-last-email-cell");
+    });
+    document.querySelectorAll(".oph-bamboo-candidate-layout-row").forEach((row) => {
+      row.classList.remove("oph-bamboo-candidate-layout-row");
+      if (row.dataset.ophOriginalGridTemplateColumns) {
+        if (row.dataset.ophOriginalGridTemplateColumns === "__unset__") {
+          row.style.removeProperty("grid-template-columns");
+        } else {
+          row.style.gridTemplateColumns = row.dataset.ophOriginalGridTemplateColumns;
+        }
+        delete row.dataset.ophOriginalGridTemplateColumns;
+      }
+    });
   }
 
   function annotateBambooCandidateRows() {

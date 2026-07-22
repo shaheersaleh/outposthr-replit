@@ -821,6 +821,20 @@
   padding-right: max(230px, 12%) !important;
 }
 
+.oph-bamboo-last-email-header,
+.oph-bamboo-last-email-cell {
+  flex: 0 1 190px !important;
+  max-width: 190px !important;
+  min-width: 120px !important;
+  overflow: hidden !important;
+  width: 190px !important;
+}
+
+.oph-bamboo-last-email-header *,
+.oph-bamboo-last-email-cell * {
+  max-width: 100% !important;
+}
+
 .oph-bamboo-row-actions {
   align-items: center;
   display: inline-flex;
