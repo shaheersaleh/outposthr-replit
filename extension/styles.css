@@ -909,10 +909,25 @@ tr > .oph-bamboo-row-actions {
 
 td.oph-bamboo-score-header,
 th.oph-bamboo-score-header {
+  height: 100% !important;
   max-width: 72px !important;
   min-width: 72px !important;
+  padding: 0 !important;
   text-align: center !important;
+  vertical-align: middle !important;
   width: 72px !important;
+}
+
+.oph-bamboo-score-header-inner {
+  align-items: center;
+  display: flex;
+  font: inherit;
+  font-weight: inherit;
+  height: 100%;
+  justify-content: center;
+  min-height: 44px;
+  text-align: center;
+  white-space: nowrap;
 }
 
 td.oph-bamboo-native-actions-cell,

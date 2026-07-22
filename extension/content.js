@@ -735,11 +735,7 @@
     ensureRankButton();
     removeRankedCandidatesPanels();
     if (isBambooCandidateTableVisible()) {
-      if (rankedScoresVisibleForCurrentJob()) {
-        annotateBambooCandidateColumns();
-      } else {
-        clearBambooCandidateColumnLayout();
-      }
+      annotateBambooCandidateColumns();
       annotateBambooCandidateRows();
     } else {
       clearBambooCandidateColumnLayout();
@@ -1677,8 +1673,10 @@
     if (!scoreHeader) {
       scoreHeader = document.createElement(actionCell.tagName === "TH" ? "th" : "td");
       scoreHeader.className = "oph-bamboo-score-header";
-      scoreHeader.textContent = "Score";
       row.insertBefore(scoreHeader, actionCell);
+    }
+    if (!scoreHeader.querySelector(".oph-bamboo-score-header-inner")) {
+      scoreHeader.innerHTML = `<div class="oph-bamboo-score-header-inner">Score</div>`;
     }
     setOutpostCellWidth(scoreHeader, BAMBOO_SCORE_COLUMN_WIDTH);
     return scoreHeader;
@@ -1755,7 +1753,6 @@
         dataMode: state.dataMode,
       });
       const existingCell = row.querySelector(".oph-bamboo-row-actions");
-      if (!showScores) continue;
       ensureNativeActionCellLayout(row);
       if (existingCell?.dataset.ophSignature === signature) {
         rankedRows.push({ row, candidate, rank });
@@ -1786,10 +1783,6 @@
       }
       insertRankCell(row, cell);
       rankedRows.push({ row, candidate, rank });
-    }
-    if (!showScores) {
-      clearBambooCandidateAnnotations();
-      return;
     }
     reorderRankedCandidateRows(rankedRows);
   }
