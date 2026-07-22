@@ -909,6 +909,7 @@ tr > .oph-bamboo-row-actions {
 
 td.oph-bamboo-score-header,
 th.oph-bamboo-score-header {
+  background: #f2f1ef !important;
   height: 100% !important;
   max-width: 72px !important;
   min-width: 72px !important;
