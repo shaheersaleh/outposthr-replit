@@ -24,6 +24,7 @@
     minimumScore: 0,
     resumePreview: null,
     resumeLoadingId: "",
+    fixedPlacements: new Map(),
   };
 
   const root = document.createElement("section");
@@ -1345,17 +1346,34 @@
   }
 
   function fixedPlacementBesideControl(control, mode) {
+    const cached = cachedFixedPlacement(mode);
+    if (cached) return cached;
     if (!control) return null;
     const rect = control.getBoundingClientRect();
     if (!rect.width || !rect.height) return null;
     const width = mode === "settings-fixed" ? 205 : 120;
-    return {
+    const placement = {
       parent: document.body,
       anchor: null,
       fixedLeft: Math.max(16, Math.round(rect.left - width - 12)),
       fixedTop: Math.max(16, Math.round(rect.top + (rect.height - 38) / 2)),
       mode,
     };
+    state.fixedPlacements.set(mode, {
+      key: fixedPlacementKey(mode),
+      placement: { ...placement },
+    });
+    return placement;
+  }
+
+  function cachedFixedPlacement(mode) {
+    const cached = state.fixedPlacements.get(mode);
+    if (cached?.key !== fixedPlacementKey(mode)) return null;
+    return { ...cached.placement };
+  }
+
+  function fixedPlacementKey(mode) {
+    return `${mode}:${location.pathname}:${Math.round(window.innerWidth)}`;
   }
 
   function fallbackOutpostControlPlacement(mode = "fallback", target = findJobDetailPanelTarget()) {
