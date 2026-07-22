@@ -833,23 +833,34 @@
 
 .oph-bamboo-candidate-row:not(tr) > .oph-bamboo-row-actions {
   position: absolute;
-  right: 116px;
+  right: 132px;
   top: 50%;
   transform: translateY(-50%);
   z-index: 2;
 }
 
 .oph-bamboo-candidate-row:not(tr) > .oph-bamboo-native-actions {
+  display: inline-flex !important;
+  opacity: 1 !important;
   position: absolute;
   right: 24px;
   top: 50%;
   transform: translateY(-50%);
+  visibility: visible !important;
   z-index: 4;
 }
 
 .oph-bamboo-native-actions-cell {
+  opacity: 1 !important;
   position: relative;
+  visibility: visible !important;
   z-index: 3;
+}
+
+.oph-bamboo-native-actions *,
+.oph-bamboo-native-actions-cell * {
+  opacity: 1 !important;
+  visibility: visible !important;
 }
 
 tr > .oph-bamboo-row-actions {
@@ -887,6 +898,10 @@ tr > .oph-bamboo-row-actions {
 }
 
 .oph-bamboo-row-actions .oph-bamboo-rank-button.is-pending {
+  pointer-events: none;
+}
+
+.oph-bamboo-row-actions.is-pending {
   pointer-events: none;
 }
 

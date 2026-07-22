@@ -1014,10 +1014,12 @@
   function insertRankCell(row, cell) {
     const anchor = nativeCandidateActionAnchor(row);
     if (row.tagName === "TR") {
-      const anchorCell = anchor?.closest("td,th");
+      const anchorCell = anchor?.closest("td,th") || nativeCandidateActionTableCell(row);
       if (anchorCell && anchorCell.parentElement === row) {
         anchorCell.classList.add("oph-bamboo-native-actions-cell");
         row.insertBefore(cell, anchorCell);
+      } else if (row.children.length >= 6) {
+        row.insertBefore(cell, row.lastElementChild);
       } else {
         row.appendChild(cell);
       }
@@ -1044,13 +1046,29 @@
         const label = `${control.getAttribute("aria-label") || ""} ${control.getAttribute("title") || ""} ${cleanText(control.textContent)}`;
         return (
           rect.width > 0 &&
-          rect.width <= 90 &&
+          rect.width <= 120 &&
           rect.left >= rowRect.left + rowRect.width * 0.72 &&
-          (/more|menu|action|options/i.test(label) || cleanText(control.textContent).length <= 3)
+          (/more|menu|action|options|ellipsis/i.test(label) || cleanText(control.textContent).length <= 4)
         );
       })
       .sort((left, right) => right.getBoundingClientRect().left - left.getBoundingClientRect().left);
     return controls[0] || null;
+  }
+
+  function nativeCandidateActionTableCell(row) {
+    const rowRect = row.getBoundingClientRect();
+    return [...row.children]
+      .filter((child) => /^(TD|TH)$/i.test(child.tagName))
+      .filter((child) => {
+        const rect = child.getBoundingClientRect();
+        return (
+          rect.width > 0 &&
+          rect.width <= 150 &&
+          rect.left >= rowRect.left + rowRect.width * 0.72 &&
+          isNativeActionShell(child)
+        );
+      })
+      .sort((left, right) => right.getBoundingClientRect().left - left.getBoundingClientRect().left)[0] || null;
   }
 
   function nativeCandidateActionChild(row) {
@@ -1064,10 +1082,27 @@
           rect.width > 0 &&
           rect.width <= 150 &&
           rect.height > 0 &&
-          rect.left >= rowRect.left + rowRect.width * 0.72
+          rect.left >= rowRect.left + rowRect.width * 0.72 &&
+          isNativeActionShell(child)
         );
       })
       .sort((left, right) => right.getBoundingClientRect().left - left.getBoundingClientRect().left)[0] || null;
+  }
+
+  function isNativeActionShell(element) {
+    const label = controlLabel(element);
+    const text = cleanText(element.innerText || element.textContent || "");
+    const compactMenuControls = [...element.querySelectorAll("button,[role='button']")]
+      .filter((control) => {
+        const rect = control.getBoundingClientRect();
+        const controlText = cleanText(control.textContent);
+        return (
+          rect.width > 0 &&
+          rect.width <= 120 &&
+          (/more|menu|action|options|ellipsis/i.test(controlLabel(control)) || controlText.length <= 4)
+        );
+      });
+    return compactMenuControls.length > 0 || text.length <= 4 || /more|menu|action|options|ellipsis/i.test(label);
   }
 
   function directChildWithin(parent, node) {
@@ -1541,6 +1576,7 @@
       row.classList.add("oph-bamboo-candidate-row");
       const cell = document.createElement(row.tagName === "TR" ? "td" : "div");
       cell.className = "oph-bamboo-row-actions";
+      cell.classList.toggle("is-pending", !showScores);
       cell.dataset.ophSignature = signature;
       const tone = scoreTone(score);
       cell.innerHTML = `
@@ -1761,6 +1797,7 @@
     if (tableRow) return tableRow;
     let element = link.parentElement;
     let fallback = link.parentElement;
+    let candidateRow = null;
     while (element && element !== document.body && !root.contains(element)) {
       const text = element.innerText || "";
       const lines = cleanLines(text);
@@ -1769,13 +1806,16 @@
         lines.length <= 18 &&
         /\b(New|Reviewed|Schedule Interview|Hired|Applied|Updated)\b/i.test(text)
       ) {
-        return element;
+        candidateRow = element;
+        if (nativeCandidateActionAnchor(element) || nativeCandidateActionChild(element)) {
+          return element;
+        }
       }
-      if (lines.length > 18) return fallback;
+      if (lines.length > 18) return candidateRow || fallback;
       fallback = element;
       element = element.parentElement;
     }
-    return fallback;
+    return candidateRow || fallback;
   }
 
   function workspaceStats() {
