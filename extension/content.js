@@ -1050,11 +1050,15 @@
     const rowRect = row.getBoundingClientRect();
     return [...row.children]
       .filter((child) => /^(TD|TH)$/i.test(child.tagName))
+      .filter((child) => (
+        !child.classList.contains("oph-bamboo-row-actions") &&
+        !child.classList.contains("oph-bamboo-candidate-detail")
+      ))
       .filter((child) => {
         const rect = child.getBoundingClientRect();
         return (
           rect.width > 0 &&
-          rect.width <= 150 &&
+          rect.width <= 260 &&
           rect.left >= rowRect.left + rowRect.width * 0.72 &&
           isNativeActionShell(child)
         );
@@ -1599,7 +1603,6 @@
   }
 
   function annotateBambooCandidateColumns() {
-    clearBambooCandidateColumnLayout();
     const placement = lastEmailColumnPlacement();
     if (!placement) return;
     applyLastEmailColumnLayout(placement.headerRow, placement.index, true);
@@ -1650,7 +1653,19 @@
     if (!cell) return;
     row.classList.add("oph-bamboo-candidate-layout-row");
     cell.classList.add(isHeader ? "oph-bamboo-last-email-header" : "oph-bamboo-last-email-cell");
+    if (/^(TD|TH)$/i.test(cell.tagName) && cell.getAttribute("width") !== "118px") {
+      cell.setAttribute("width", "118px");
+    }
+    if (isHeader) applyNativeActionHeaderLayout(cells[index + 1]);
     tightenGridColumn(row, index);
+  }
+
+  function applyNativeActionHeaderLayout(cell) {
+    if (!cell || !/^(TD|TH)$/i.test(cell.tagName)) return;
+    cell.classList.add("oph-bamboo-native-actions-cell");
+    if (cell.getAttribute("width") !== "104px") {
+      cell.setAttribute("width", "104px");
+    }
   }
 
   function columnChildren(row) {
@@ -1675,7 +1690,10 @@
       row.dataset.ophOriginalGridTemplateColumns = row.style.gridTemplateColumns || "__unset__";
     }
     columns[index] = "minmax(88px, 118px)";
-    row.style.gridTemplateColumns = columns.join(" ");
+    const nextTemplate = columns.join(" ");
+    if (row.style.gridTemplateColumns !== nextTemplate) {
+      row.style.gridTemplateColumns = nextTemplate;
+    }
   }
 
   function clearBambooCandidateColumnLayout() {
@@ -1718,7 +1736,7 @@
         dataMode: state.dataMode,
       });
       const existingCell = row.querySelector(".oph-bamboo-row-actions");
-      clearNativeActionHelpers(row);
+      ensureNativeActionCellLayout(row);
       if (existingCell?.dataset.ophSignature === signature) {
         rankedRows.push({ row, candidate, rank });
         continue;
@@ -1730,6 +1748,7 @@
       row.classList.add("oph-bamboo-candidate-row");
       const cell = document.createElement(row.tagName === "TR" ? "td" : "div");
       cell.className = "oph-bamboo-row-actions";
+      if (row.tagName === "TR") cell.setAttribute("width", "72px");
       cell.classList.toggle("is-pending", !showScores);
       cell.dataset.ophSignature = signature;
       const tone = scoreTone(score);
@@ -1759,6 +1778,18 @@
     scope.querySelectorAll?.(".oph-bamboo-native-actions, .oph-bamboo-native-actions-cell").forEach((element) => {
       element.classList.remove("oph-bamboo-native-actions", "oph-bamboo-native-actions-cell");
     });
+  }
+
+  function ensureNativeActionCellLayout(row) {
+    const cell = nativeCandidateActionTableCell(row);
+    if (!cell) return null;
+    cell.classList.add("oph-bamboo-native-actions-cell");
+    if (cell.getAttribute("width") !== "104px") {
+      cell.setAttribute("width", "104px");
+    }
+    const action = nativeCandidateActionAnchor(row, cell);
+    action?.classList.add("oph-bamboo-native-actions");
+    return cell;
   }
 
   function clearBambooCandidateAnnotations() {

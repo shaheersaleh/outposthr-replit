@@ -883,10 +883,10 @@
 .oph-bamboo-row-actions {
   align-items: center;
   display: inline-flex;
-  flex: 0 0 76px;
+  flex: 0 0 72px;
   justify-content: center;
   margin-left: 0;
-  min-width: 76px;
+  min-width: 72px;
   padding: 8px 4px;
 }
 
@@ -900,8 +900,36 @@
 
 tr > .oph-bamboo-row-actions {
   display: table-cell;
+  max-width: 72px !important;
+  min-width: 72px !important;
   text-align: center;
   white-space: nowrap;
+  width: 72px !important;
+}
+
+td.oph-bamboo-native-actions-cell,
+th.oph-bamboo-native-actions-cell {
+  max-width: 104px !important;
+  min-width: 104px !important;
+  overflow: visible !important;
+  width: 104px !important;
+}
+
+.oph-bamboo-native-actions-cell *,
+.oph-bamboo-native-actions {
+  overflow: visible !important;
+  visibility: visible !important;
+}
+
+.oph-bamboo-native-actions-cell [data-fabric-component="TableCellTruncate"],
+.oph-bamboo-native-actions-cell [class*="cellMask" i] {
+  overflow: visible !important;
+}
+
+.oph-bamboo-native-actions-cell [data-js-row-select-blacklist="true"] {
+  align-items: center !important;
+  display: flex !important;
+  justify-content: center !important;
 }
 
 .oph-bamboo-row-actions button {
