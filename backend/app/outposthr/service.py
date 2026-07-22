@@ -5,9 +5,12 @@ from datetime import datetime, timezone
 import hashlib
 import html
 import json
+import os
 from io import BytesIO
 from pathlib import Path
 import re
+import shutil
+import subprocess
 from tempfile import TemporaryDirectory
 from typing import Any
 from uuid import uuid4
@@ -786,7 +789,12 @@ def _pdf_resume_preview(
         try:
             metadata = json.loads(meta_path.read_text())
             preview_engine = metadata.get("previewEngine")
-            if preview_engine in {"raw-pdf", "text"}:
+            stale_text_preview = (
+                preview_engine == "text"
+                and _is_office_document(content, content_type, filename)
+                and _find_office_converter()
+            )
+            if preview_engine in {"libreoffice", "text"} and not stale_text_preview:
                 return (
                     preview_path.read_bytes(),
                     "application/pdf",
@@ -795,15 +803,19 @@ def _pdf_resume_preview(
         except (OSError, json.JSONDecodeError):
             pass
 
-    text = _resume_text_from_bytes(content, content_type)
-    if not text:
-        text = (
-            "OutpostHR downloaded this BambooHR resume attachment, but the file "
-            "type could not be converted into readable preview text."
-        )
+    converted = _office_document_to_pdf_preview(content, content_type, filename)
+    if converted:
+        preview_pdf, preview_engine = converted
+    else:
+        text = _resume_text_from_bytes(content, content_type)
+        if not text:
+            text = (
+                "OutpostHR downloaded this BambooHR resume attachment, but the file "
+                "type could not be converted into readable preview text."
+            )
 
-    preview_pdf = _text_to_pdf_preview(text, filename)
-    preview_engine = "text"
+        preview_pdf = _text_to_pdf_preview(text, filename)
+        preview_engine = "text"
     preview_filename = f"{Path(filename).stem or 'resume'}-preview.pdf"
     RESUME_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     preview_path.write_bytes(preview_pdf)
@@ -819,6 +831,103 @@ def _pdf_resume_preview(
         )
     )
     return preview_pdf, "application/pdf", preview_filename
+
+
+def _office_document_to_pdf_preview(
+    content: bytes, content_type: str, filename: str
+) -> tuple[bytes, str] | None:
+    if not _is_office_document(content, content_type, filename):
+        return None
+    converter = _find_office_converter()
+    if not converter:
+        return None
+
+    suffix = Path(filename).suffix.lower()
+    if suffix not in {".doc", ".docx", ".odt", ".rtf"}:
+        suffix = ".docx" if content.startswith(b"PK") else suffix
+    if suffix not in {".doc", ".docx", ".odt", ".rtf"}:
+        return None
+
+    try:
+        with TemporaryDirectory(prefix="outposthr-resume-office-") as directory:
+            root = Path(directory)
+            profile = root / "lo-profile"
+            runtime = root / "lo-runtime"
+            runtime.mkdir()
+            source_path = root / f"resume{suffix}"
+            source_path.write_bytes(content)
+            completed = subprocess.run(
+                [
+                    converter,
+                    "--headless",
+                    "--nologo",
+                    "--nofirststartwizard",
+                    "--nodefault",
+                    "--nolockcheck",
+                    f"-env:UserInstallation=file:///{profile.as_posix()}",
+                    "--convert-to",
+                    "pdf",
+                    "--outdir",
+                    str(root),
+                    str(source_path),
+                ],
+                check=False,
+                capture_output=True,
+                env={
+                    **dict(os.environ),
+                    "HOME": str(profile),
+                    "XDG_CONFIG_HOME": str(profile / "config"),
+                    "XDG_CACHE_HOME": str(profile / "cache"),
+                    "XDG_RUNTIME_DIR": str(runtime),
+                    "SAL_USE_VCLPLUGIN": "svp",
+                },
+                timeout=120,
+            )
+            output_path = source_path.with_suffix(".pdf")
+            if completed.returncode != 0 or not output_path.exists():
+                return None
+            pdf = output_path.read_bytes()
+            if pdf.startswith(b"%PDF"):
+                return pdf, "libreoffice"
+    except Exception:
+        return None
+    return None
+
+
+def _is_office_document(content: bytes, content_type: str, filename: str) -> bool:
+    suffix = Path(filename).suffix.lower()
+    normalized_type = content_type.partition(";")[0].strip().casefold()
+    return (
+        suffix in {".doc", ".docx", ".odt", ".rtf"}
+        or normalized_type
+        in {
+            "application/msword",
+            "application/rtf",
+            "application/vnd.oasis.opendocument.text",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        }
+        or content.startswith(b"PK")
+    )
+
+
+def _find_office_converter() -> str | None:
+    for executable in ("libreoffice", "soffice", "lowriter"):
+        converter = shutil.which(executable)
+        if converter:
+            return converter
+
+    candidates = [
+        Path(__file__).resolve().parents[2] / ".tools" / "libreoffice" / "program" / "soffice.exe",
+        Path(__file__).resolve().parents[2] / ".tools" / "LibreOffice" / "program" / "soffice.exe",
+        Path(r"C:\Program Files\LibreOffice\program\soffice.exe"),
+        Path(r"C:\Program Files (x86)\LibreOffice\program\soffice.exe"),
+        Path(r"C:\Program Files\OpenOffice 4\program\soffice.exe"),
+        Path(r"C:\Program Files (x86)\OpenOffice 4\program\soffice.exe"),
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    return None
 
 
 def _render_pdf_preview_pages(application_id: int, pdf: bytes) -> list[Path]:

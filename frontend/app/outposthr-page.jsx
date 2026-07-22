@@ -48,7 +48,7 @@ const fallbackWorkspace = {
   writebacks: [],
 };
 
-const RESUME_PREVIEW_CACHE = "outposthr-resume-preview-v3";
+const RESUME_PREVIEW_CACHE = "outposthr-resume-preview-v4";
 let workspaceCache = null;
 let workspaceRequest = null;
 
@@ -510,10 +510,11 @@ export default function OutpostHRPage({
     if (!pageCount) {
       throw new Error("This resume preview has no rendered pages.");
     }
+    const previewSource = metadata.data?.previewSource || "preview";
     const pageUrls = [];
     try {
       for (let pageNumber = 1; pageNumber <= pageCount; pageNumber += 1) {
-        const cacheKey = `${window.location.origin}/__outposthr_resume_page/${candidate.id}/${pageNumber}`;
+        const cacheKey = `${window.location.origin}/__outposthr_resume_page/${candidate.id}/${previewSource}/${pageNumber}`;
         let blob = await readCachedResume(cacheKey);
         if (!blob) {
           const response = await outpostHrApi.resumePage(candidate.id, pageNumber);

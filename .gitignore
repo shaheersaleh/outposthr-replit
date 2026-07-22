@@ -1,6 +1,7 @@
 .vscode/
 node_modules
 .tools/
+backend/.tools/
 .backend*.log
 .frontend*.log
 .outposthr-cache/
