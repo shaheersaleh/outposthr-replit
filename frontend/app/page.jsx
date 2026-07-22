@@ -6,6 +6,7 @@ import {
   ArrowLeft,
   ArrowRight,
   BriefcaseBusiness,
+  CalendarDays,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -61,6 +62,19 @@ function initials(name = "HR") {
 function formatDate(value) {
   if (!value) return "Not synced";
   return new Intl.DateTimeFormat("en", { month: "short", day: "numeric" }).format(new Date(value));
+}
+
+function isWithinTimeFilter(value, filter) {
+  if (!value || filter === "all") return true;
+  const appliedAt = new Date(value).getTime();
+  if (Number.isNaN(appliedAt)) return false;
+  const now = Date.now();
+  const days = {
+    today: 1,
+    week: 7,
+    month: 30,
+  }[filter];
+  return days ? now - appliedAt <= days * 24 * 60 * 60 * 1000 : true;
 }
 
 function scoreTone(score = 0) {
@@ -144,6 +158,7 @@ export default function OutpostHRPage() {
   const [expandedCandidateId, setExpandedCandidateId] = useState("");
   const [minimumScore, setMinimumScore] = useState(0);
   const [query, setQuery] = useState("");
+  const [timeFilter, setTimeFilter] = useState("all");
   const [sortMode, setSortMode] = useState("score-desc");
   const [loading, setLoading] = useState(true);
   const [candidateLoading, setCandidateLoading] = useState(false);
@@ -218,6 +233,7 @@ export default function OutpostHRPage() {
     return workspace.candidates
       .filter((candidate) => candidate.jobId === selectedJob?.id)
       .filter((candidate) => (candidate.analysis?.overallScore || 0) >= minimumScore)
+      .filter((candidate) => isWithinTimeFilter(candidate.appliedAt, timeFilter))
       .filter((candidate) => {
         if (!normalizedQuery) return true;
         return [
@@ -238,7 +254,7 @@ export default function OutpostHRPage() {
         if (sortMode === "applied") return new Date(b.appliedAt) - new Date(a.appliedAt);
         return (b.analysis?.overallScore || 0) - (a.analysis?.overallScore || 0);
       });
-  }, [workspace.candidates, selectedJob, minimumScore, query, sortMode]);
+  }, [workspace.candidates, selectedJob, minimumScore, query, timeFilter, sortMode]);
 
   const stats = useMemo(() => {
     const scored = workspace.candidates.filter((candidate) => candidate.analysis?.overallScore > 0);
@@ -405,7 +421,9 @@ export default function OutpostHRPage() {
               setQuery={setQuery}
               setSelectedJobId={setSelectedJobId}
               setSortMode={setSortMode}
+              setTimeFilter={setTimeFilter}
               sortMode={sortMode}
+              timeFilter={timeFilter}
               viewResume={viewResume}
               workspace={workspace}
             />
@@ -545,10 +563,14 @@ function JobsView({
   setQuery,
   setSelectedJobId,
   setSortMode,
+  setTimeFilter,
   sortMode,
+  timeFilter,
   viewResume,
   workspace,
 }) {
+  const selectedRequirements = selectedJob?.requirements || [];
+  const [jobDescriptionOpen, setJobDescriptionOpen] = useState(false);
   if (!selectedJob) {
     return (
       <div className="content-wrap jobs-flow">
@@ -570,6 +592,7 @@ function JobsView({
                   setExpandedCandidateId("");
                   setMinimumScore(0);
                   setQuery("");
+                  setTimeFilter("all");
                 }}
                 type="button"
               >
@@ -612,6 +635,7 @@ function JobsView({
             onClick={() => {
               setMinimumScore(0);
               setQuery("");
+              setTimeFilter("all");
             }}
             type="button"
           >
@@ -653,6 +677,18 @@ function JobsView({
           <ChevronDown size={14} />
         </div>
 
+        <label className="field-label">APPLIED</label>
+        <div className="select-shell">
+          <CalendarDays size={15} />
+          <select value={timeFilter} onChange={(event) => setTimeFilter(event.target.value)}>
+            <option value="all">Any time</option>
+            <option value="today">Last 24 hours</option>
+            <option value="week">Last 7 days</option>
+            <option value="month">Last 30 days</option>
+          </select>
+          <ChevronDown size={14} />
+        </div>
+
         <label className="field-label">WORKFLOW</label>
         <div className="check-list">
           <label><input type="checkbox" checked readOnly /> BambooHR data <span>ON</span></label>
@@ -672,6 +708,7 @@ function JobsView({
                 onClick={() => {
                   setSelectedJobId("");
                   setExpandedCandidateId("");
+                  setTimeFilter("all");
                 }}
                 variant="secondary"
               >
@@ -684,6 +721,36 @@ function JobsView({
             </div>
           }
         />
+
+        <div className="card job-description-dropdown">
+          <button
+            aria-expanded={jobDescriptionOpen}
+            className="job-description-toggle"
+            onClick={() => setJobDescriptionOpen((open) => !open)}
+            type="button"
+          >
+            <span><FileText size={15} /> Job description</span>
+            <small>BambooHR job {selectedJob.bambooJobId} · Posted {formatDate(selectedJob.postedAt)}</small>
+            <ChevronDown className={jobDescriptionOpen ? "job-chevron expanded" : "job-chevron"} size={18} />
+          </button>
+          {jobDescriptionOpen ? (
+            <div className="job-description-content">
+              <p>{selectedJob.description}</p>
+              <div>
+                <span className="eyebrow">REQUIREMENTS</span>
+                <ul>
+                  {selectedRequirements.map((requirement) => (
+                    <li key={requirement.label}>
+                      <CheckCircle2 size={13} />
+                      <span>{requirement.label}</span>
+                      <b>{requirement.importance}</b>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            </div>
+          ) : null}
+        </div>
 
         <div className="results-bar">
           <div>
