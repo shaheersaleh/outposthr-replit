@@ -2,6 +2,9 @@
   if (window.__outpostHrBambooMounted) return;
   window.__outpostHrBambooMounted = true;
 
+  const extensionApi = globalThis.browser || globalThis.chrome;
+  const usesPromiseExtensionApi = Boolean(globalThis.browser?.runtime?.sendMessage);
+
   const state = {
     apiBase: "http://localhost:4000",
     panelOpen: !isBambooJobDetailPage(),
@@ -30,17 +33,23 @@
   const BAMBOO_LAST_EMAIL_COLUMN_WIDTH = 180;
   const BAMBOO_SCORE_COLUMN_WIDTH = 72;
   const BAMBOO_NATIVE_ACTION_COLUMN_WIDTH = 104;
+  const BAMBOO_STARTUP_STABLE_MS = 450;
+  const BAMBOO_STARTUP_MAX_WAIT_MS = 1800;
+  const BAMBOO_MUTATION_DEBOUNCE_MS = 90;
 
   const root = document.createElement("section");
   root.id = "outposthr-bamboo-extension";
   root.setAttribute("aria-label", "OutpostHR BambooHR extension");
-  let annotateScheduled = false;
+  let annotateTimer = 0;
+  let startupAnnotationTimer = 0;
+  let startupAnnotationGateOpen = !isBambooHiringPage();
+  const startupAnnotationStartedAt = performance.now();
 
   mountRoot();
   wireEvents();
   loadApiBase().then(loadWorkspace);
 
-  chrome.runtime.onMessage.addListener((message) => {
+  extensionApi?.runtime?.onMessage?.addListener((message) => {
     if (message?.type === "outposthr:toggle") {
       showToast("OutpostHR is active on this BambooHR page.");
       annotateBambooTables();
@@ -49,7 +58,11 @@
 
   const observer = new MutationObserver((mutations) => {
     if (mutations.every((mutation) => isOutpostMutation(mutation.target))) return;
-    scheduleAnnotateBambooTables();
+    if (shouldDelayStartupAnnotations()) {
+      scheduleStartupAnnotation();
+    } else {
+      scheduleAnnotateBambooTables();
+    }
   });
   observer.observe(document.body, { childList: true, subtree: true });
 
@@ -338,11 +351,14 @@
     const candidate = findCandidate(candidateId);
     if (!candidate) return;
     try {
-      await sendMessage({
+      const response = await sendMessage({
         type: "outposthr:download",
         path: `/api/v1/outposthr/applications/${encodeURIComponent(candidateId)}/resume/download`,
         filename: `${slug(candidate.candidateName)}-resume.pdf`,
       });
+      if (response.dataUrl) {
+        downloadDataUrl(response.dataUrl, response.filename || `${slug(candidate.candidateName)}-resume.pdf`);
+      }
       showToast("Resume download started.");
     } catch (error) {
       state.error = errorMessage(error);
@@ -707,12 +723,25 @@
   }
 
   function scheduleAnnotateBambooTables() {
-    if (annotateScheduled) return;
-    annotateScheduled = true;
-    window.requestAnimationFrame(() => {
-      annotateScheduled = false;
-      annotateBambooTables();
-    });
+    window.clearTimeout(annotateTimer);
+    annotateTimer = window.setTimeout(() => {
+      annotateBambooTables({ force: true });
+    }, BAMBOO_MUTATION_DEBOUNCE_MS);
+  }
+
+  function shouldDelayStartupAnnotations() {
+    return isBambooHiringPage() && !startupAnnotationGateOpen;
+  }
+
+  function scheduleStartupAnnotation() {
+    window.clearTimeout(startupAnnotationTimer);
+    const elapsed = performance.now() - startupAnnotationStartedAt;
+    const remaining = BAMBOO_STARTUP_MAX_WAIT_MS - elapsed;
+    const delay = Math.max(0, Math.min(BAMBOO_STARTUP_STABLE_MS, remaining));
+    startupAnnotationTimer = window.setTimeout(() => {
+      startupAnnotationGateOpen = true;
+      annotateBambooTables({ force: true });
+    }, delay);
   }
 
   function isOutpostMutation(target) {
@@ -727,7 +756,11 @@
     );
   }
 
-  function annotateBambooTables() {
+  function annotateBambooTables(options = {}) {
+    if (!options.force && shouldDelayStartupAnnotations()) {
+      scheduleStartupAnnotation();
+      return;
+    }
     ensureJobScoringPanel();
     ensureRankButton();
     removeRankedCandidatesPanels();
@@ -834,7 +867,7 @@
 
   function extensionAssetUrl(path) {
     try {
-      return chrome.runtime.getURL(path);
+      return extensionApi?.runtime?.getURL(path) || "";
     } catch {
       return "";
     }
@@ -2111,19 +2144,40 @@
   }
 
   function sendMessage(message) {
+    const runtime = extensionApi?.runtime;
+    if (!runtime?.sendMessage) {
+      return Promise.reject(new Error("OutpostHR extension APIs are not available in this browser."));
+    }
+    if (usesPromiseExtensionApi) {
+      return runtime.sendMessage(message).then(validateExtensionResponse);
+    }
     return new Promise((resolve, reject) => {
-      chrome.runtime.sendMessage(message, (response) => {
-        if (chrome.runtime.lastError) {
-          reject(new Error(chrome.runtime.lastError.message));
+      runtime.sendMessage(message, (response) => {
+        if (runtime.lastError) {
+          reject(new Error(runtime.lastError.message));
           return;
         }
-        if (!response?.ok) {
-          reject(new Error(response?.message || "OutpostHR extension request failed."));
-          return;
-        }
-        resolve(response);
+        validateExtensionResponse(response).then(resolve, reject);
       });
     });
+  }
+
+  async function validateExtensionResponse(response) {
+    if (!response?.ok) {
+      throw new Error(response?.message || "OutpostHR extension request failed.");
+    }
+    return response;
+  }
+
+  function downloadDataUrl(dataUrl, filename) {
+    const link = document.createElement("a");
+    link.href = dataUrl;
+    link.download = filename || "resume.pdf";
+    link.rel = "noopener";
+    link.style.display = "none";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
   }
 
   function showToast(message) {
@@ -2216,6 +2270,10 @@
 
   function isBambooJobDetailPage() {
     return /\/hiring\/jobs\/\d+/.test(location.pathname);
+  }
+
+  function isBambooHiringPage() {
+    return /\/hiring(?:\/|$)/.test(location.pathname);
   }
 
   function isBambooCandidateTableVisible() {

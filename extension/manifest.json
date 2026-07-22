@@ -13,6 +13,7 @@
     "http://127.0.0.1:4000/*"
   ],
   "background": {
+    "scripts": ["background.js"],
     "service_worker": "background.js"
   },
   "content_scripts": [
@@ -28,5 +29,11 @@
       "resources": ["logofinal.png"],
       "matches": ["https://*.bamboohr.com/*"]
     }
-  ]
+  ],
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "outposthr-bamboo@outposthr.local",
+      "strict_min_version": "121.0"
+    }
+  }
 }

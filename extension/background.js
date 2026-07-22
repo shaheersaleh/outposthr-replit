@@ -1,23 +1,36 @@
 const DEFAULT_API_BASE = "http://localhost:4000";
+const extensionApi = globalThis.browser || globalThis.chrome;
+const usesPromiseExtensionApi = Boolean(globalThis.browser?.runtime?.onMessage);
+const extensionAction = extensionApi.action || extensionApi.browserAction;
+const extensionStorage = extensionApi.storage?.sync || extensionApi.storage?.local;
 
-chrome.action.onClicked.addListener((tab) => {
+extensionAction?.onClicked?.addListener((tab) => {
   if (!tab.id) return;
-  chrome.tabs.sendMessage(tab.id, { type: "outposthr:toggle" }, () => {
-    void chrome.runtime.lastError;
-  });
+  sendTabMessage(tab.id, { type: "outposthr:toggle" });
 });
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-  handleMessage(message)
-    .then((payload) => sendResponse({ ok: true, ...payload }))
-    .catch((error) => {
-      sendResponse({
+if (usesPromiseExtensionApi) {
+  extensionApi.runtime.onMessage.addListener((message) => (
+    handleMessage(message)
+      .then((payload) => ({ ok: true, ...payload }))
+      .catch((error) => ({
         ok: false,
         message: error instanceof Error ? error.message : "OutpostHR request failed.",
+      }))
+  ));
+} else {
+  extensionApi.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+    handleMessage(message)
+      .then((payload) => sendResponse({ ok: true, ...payload }))
+      .catch((error) => {
+        sendResponse({
+          ok: false,
+          message: error instanceof Error ? error.message : "OutpostHR request failed.",
+        });
       });
-    });
-  return true;
-});
+    return true;
+  });
+}
 
 async function handleMessage(message) {
   if (!message || typeof message !== "object") {
@@ -44,12 +57,16 @@ async function handleMessage(message) {
 
   if (message.type === "outposthr:download") {
     const file = await apiBinary(message.path, message.options || {});
-    await downloadFile({
-      url: file.dataUrl,
-      filename: safeFilename(message.filename || file.filename || "resume.pdf"),
-      saveAs: true,
-    });
-    return { filename: file.filename };
+    const filename = safeFilename(message.filename || file.filename || "resume.pdf");
+    if (extensionApi.downloads?.download) {
+      await downloadFile({
+        url: file.dataUrl,
+        filename,
+        saveAs: true,
+      });
+      return { filename };
+    }
+    return { filename, dataUrl: file.dataUrl };
   }
 
   throw new Error("Unsupported OutpostHR extension message.");
@@ -61,10 +78,13 @@ async function getApiBase() {
 }
 
 function storageGet(defaults) {
+  if (usesPromiseExtensionApi) {
+    return extensionStorage.get(defaults);
+  }
   return new Promise((resolve, reject) => {
-    chrome.storage.sync.get(defaults, (result) => {
-      if (chrome.runtime.lastError) {
-        reject(new Error(chrome.runtime.lastError.message));
+    extensionStorage.get(defaults, (result) => {
+      if (extensionApi.runtime.lastError) {
+        reject(new Error(extensionApi.runtime.lastError.message));
         return;
       }
       resolve(result || defaults);
@@ -73,10 +93,13 @@ function storageGet(defaults) {
 }
 
 function storageSet(value) {
+  if (usesPromiseExtensionApi) {
+    return extensionStorage.set(value);
+  }
   return new Promise((resolve, reject) => {
-    chrome.storage.sync.set(value, () => {
-      if (chrome.runtime.lastError) {
-        reject(new Error(chrome.runtime.lastError.message));
+    extensionStorage.set(value, () => {
+      if (extensionApi.runtime.lastError) {
+        reject(new Error(extensionApi.runtime.lastError.message));
         return;
       }
       resolve();
@@ -85,14 +108,27 @@ function storageSet(value) {
 }
 
 function downloadFile(options) {
+  if (usesPromiseExtensionApi) {
+    return extensionApi.downloads.download(options);
+  }
   return new Promise((resolve, reject) => {
-    chrome.downloads.download(options, (downloadId) => {
-      if (chrome.runtime.lastError) {
-        reject(new Error(chrome.runtime.lastError.message));
+    extensionApi.downloads.download(options, (downloadId) => {
+      if (extensionApi.runtime.lastError) {
+        reject(new Error(extensionApi.runtime.lastError.message));
         return;
       }
       resolve(downloadId);
     });
+  });
+}
+
+function sendTabMessage(tabId, message) {
+  if (usesPromiseExtensionApi) {
+    extensionApi.tabs.sendMessage(tabId, message).catch(() => {});
+    return;
+  }
+  extensionApi.tabs.sendMessage(tabId, message, () => {
+    void extensionApi.runtime.lastError;
   });
 }
 
