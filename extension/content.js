@@ -252,6 +252,7 @@
     state.scoring = true;
     state.error = "";
     render();
+    annotateBambooTables();
     try {
       const payload = await apiJson(`/api/v1/outposthr/jobs/${encodeURIComponent(jobId)}/score`, {
         method: "POST",
@@ -565,7 +566,6 @@
         </div>
         <div class="oph-candidate-actions">
           <button data-oph-action="download-resume" data-oph-id="${escapeAttr(candidate.id)}" type="button">Download resume</button>
-          <button class="oph-primary" data-oph-action="draft-comment" data-oph-id="${escapeAttr(candidate.id)}" type="button">Draft comment</button>
         </div>
       </div>
     `;
@@ -686,9 +686,6 @@
             ` : ""}
           </div>
 
-          <footer class="oph-candidate-modal-footer">
-            <button class="oph-native-primary" data-oph-action="draft-comment" data-oph-id="${escapeAttr(candidate.id)}" type="button">Draft comment</button>
-          </footer>
         </section>
       </div>
     `;
@@ -820,10 +817,11 @@
   }
 
   function renderRankButton(job) {
+    const isRanking = state.scoring;
     return `
-      <button class="oph-rank-trigger" data-oph-action="rank-job" data-oph-id="${escapeAttr(job.id)}" type="button">
-        ${logoMarkup()}
-        <span>${state.scoring ? "Ranking..." : "Rank"}</span>
+      <button class="oph-rank-trigger ${isRanking ? "is-loading" : ""}" data-oph-action="rank-job" data-oph-id="${escapeAttr(job.id)}" type="button" ${isRanking ? "aria-busy=\"true\" disabled" : ""}>
+        ${isRanking ? `<span class="oph-button-spinner" aria-hidden="true"></span>` : logoMarkup()}
+        <span>${isRanking ? "Ranking" : "Rank"}</span>
       </button>
     `;
   }
@@ -926,11 +924,6 @@
             </section>
           </div>
 
-          <footer class="oph-detail-footer">
-            <div>
-              <button class="oph-native-primary" data-oph-action="draft-comment" data-oph-id="${escapeAttr(candidate.id)}" type="button">Draft comment</button>
-            </div>
-          </footer>
         </article>
       </div>
     `;

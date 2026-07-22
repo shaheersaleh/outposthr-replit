@@ -564,6 +564,26 @@
   border-color: var(--oph-green-dark);
 }
 
+.oph-rank-trigger.is-loading {
+  background: var(--oph-green-dark);
+  border-color: var(--oph-green-dark);
+  cursor: progress;
+}
+
+.oph-rank-trigger:disabled {
+  opacity: 1;
+}
+
+.oph-button-spinner {
+  animation: oph-spin .75s linear infinite;
+  border: 3px solid rgba(255, 255, 255, .38);
+  border-radius: 50%;
+  border-top-color: #fff;
+  flex: 0 0 auto;
+  height: 24px;
+  width: 24px;
+}
+
 .oph-control-logo {
   background: #fff;
   border-radius: 50%;
@@ -902,7 +922,9 @@ tr > .oph-bamboo-row-actions {
   display: table-cell;
   max-width: 72px !important;
   min-width: 72px !important;
+  padding: 0 !important;
   text-align: center;
+  vertical-align: middle !important;
   white-space: nowrap;
   width: 72px !important;
 }
@@ -974,9 +996,12 @@ th.oph-bamboo-native-actions-cell {
   display: grid;
   gap: 0;
   justify-items: center;
+  margin: 0 auto;
   min-height: 48px;
   min-width: 54px;
   padding: 0 4px;
+  place-items: center;
+  width: 100%;
 }
 
 .oph-bamboo-row-actions .oph-bamboo-rank-button:disabled {
@@ -1000,6 +1025,7 @@ th.oph-bamboo-native-actions-cell {
   font: 800 13px/1 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
   height: 43px;
   justify-content: center;
+  margin: 0 auto;
   width: 43px;
 }
 
