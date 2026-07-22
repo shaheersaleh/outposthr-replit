@@ -1511,19 +1511,21 @@
     const candidates = currentCandidatePool();
     const links = candidateLinksOnPage();
     const rankedRows = [];
+    const showScores = rankedScoresVisibleForCurrentJob();
     for (const link of links) {
       const row = bambooCandidateRowElement(link);
       if (!row) continue;
       const candidate = candidateForLink(link, row, candidates);
       if (!candidate) continue;
-      const score = candidate.analysis?.overallScore || 0;
-      const rank = candidateRank(candidate, candidates);
+      const score = showScores ? candidate.analysis?.overallScore || 0 : 0;
+      const rank = showScores ? candidateRank(candidate, candidates) : 0;
       const expanded = state.expandedCandidateId === candidate.id;
       const signature = JSON.stringify({
         candidateId: candidate.id,
         rank,
         score,
         expanded,
+        showScores,
         loading: state.resumeLoadingId === candidate.id,
         dataMode: state.dataMode,
       });
@@ -1542,19 +1544,25 @@
       cell.dataset.ophSignature = signature;
       const tone = scoreTone(score);
       cell.innerHTML = `
-        <button class="oph-bamboo-rank-button" type="button" data-row-action="details" aria-expanded="${expanded}" aria-label="View score details for ${escapeAttr(candidate.candidateName)}">
+        <button class="oph-bamboo-rank-button ${showScores ? "" : "is-pending"}" type="button" data-row-action="details" aria-expanded="${expanded}" aria-label="${showScores ? `View score details for ${escapeAttr(candidate.candidateName)}` : "Rank candidates to view score details"}" ${showScores ? "" : "disabled"}>
           <b class="oph-score-ring score-${tone}">${score || "--"}</b>
         </button>
       `;
-      cell.querySelector("[data-row-action='details']").addEventListener("click", (event) => {
-        event.preventDefault();
-        event.stopPropagation();
-        toggleCandidate(candidate.id);
-      });
+      if (showScores) {
+        cell.querySelector("[data-row-action='details']").addEventListener("click", (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          toggleCandidate(candidate.id);
+        });
+      }
       insertRankCell(row, cell);
       rankedRows.push({ row, candidate, rank });
     }
     reorderRankedCandidateRows(rankedRows);
+  }
+
+  function rankedScoresVisibleForCurrentJob() {
+    return Boolean(state.rankedPanelJobId && state.rankedPanelJobId === currentSelectedJobId());
   }
 
   function clearBambooCandidateAnnotations() {

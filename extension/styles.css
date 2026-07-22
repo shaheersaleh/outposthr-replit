@@ -535,9 +535,9 @@
 .oph-rank-trigger {
   align-items: center;
   display: inline-flex;
-  gap: 8px;
+  gap: 9px;
   justify-content: center;
-  min-height: 38px;
+  min-height: 42px;
 }
 
 .oph-ranking-trigger {
@@ -569,10 +569,10 @@
   border-radius: 50%;
   display: inline-block;
   flex: 0 0 auto;
-  height: 20px;
+  height: 24px;
   object-fit: contain;
   padding: 2px;
-  width: 20px;
+  width: 24px;
 }
 
 .oph-ranking-dropdown {
@@ -818,22 +818,22 @@
 }
 
 .oph-bamboo-candidate-row:not(tr) {
-  padding-right: max(150px, 8%) !important;
+  padding-right: max(230px, 12%) !important;
 }
 
 .oph-bamboo-row-actions {
   align-items: center;
   display: inline-flex;
-  flex: 0 0 68px;
+  flex: 0 0 76px;
   justify-content: center;
   margin-left: 0;
-  min-width: 68px;
+  min-width: 76px;
   padding: 8px 4px;
 }
 
 .oph-bamboo-candidate-row:not(tr) > .oph-bamboo-row-actions {
   position: absolute;
-  right: 74px;
+  right: 116px;
   top: 50%;
   transform: translateY(-50%);
   z-index: 2;
@@ -841,10 +841,10 @@
 
 .oph-bamboo-candidate-row:not(tr) > .oph-bamboo-native-actions {
   position: absolute;
-  right: 14px;
+  right: 24px;
   top: 50%;
   transform: translateY(-50%);
-  z-index: 3;
+  z-index: 4;
 }
 
 .oph-bamboo-native-actions-cell {
@@ -881,6 +881,15 @@ tr > .oph-bamboo-row-actions {
   padding: 0 4px;
 }
 
+.oph-bamboo-row-actions .oph-bamboo-rank-button:disabled {
+  cursor: default;
+  opacity: 1;
+}
+
+.oph-bamboo-row-actions .oph-bamboo-rank-button.is-pending {
+  pointer-events: none;
+}
+
 .oph-score-ring {
   align-items: center;
   border: 2px solid currentColor;
@@ -913,7 +922,7 @@ tr > .oph-bamboo-row-actions {
   color: #9a9690;
 }
 
-.oph-bamboo-row-actions button:hover {
+.oph-bamboo-row-actions button:not(:disabled):hover {
   border-color: var(--oph-green);
   box-shadow: 0 2px 8px rgba(47, 125, 36, .14);
 }
