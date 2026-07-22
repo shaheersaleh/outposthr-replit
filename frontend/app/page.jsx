@@ -30,6 +30,7 @@ import {
   X,
   Zap,
 } from "lucide-react";
+import { useRouter } from "next/navigation";
 import { useEffect, useMemo, useState } from "react";
 import { outpostHrApi } from "../lib/api";
 
@@ -48,7 +49,69 @@ const fallbackWorkspace = {
   writebacks: [],
 };
 
-const RESUME_PREVIEW_CACHE = "outposthr-resume-preview-v2";
+const RESUME_PREVIEW_CACHE = "outposthr-resume-preview-v3";
+
+function readRouteState(defaultView = "dashboard") {
+  if (typeof window === "undefined") {
+    return { view: defaultView, jobId: "", candidateId: "" };
+  }
+  const routeIsJobs = window.location.pathname.startsWith("/jobs");
+  const params = new URLSearchParams(window.location.search);
+  return {
+    view: routeIsJobs ? "jobs" : "dashboard",
+    jobId: routeIsJobs ? params.get("job") || "" : "",
+    candidateId: routeIsJobs ? params.get("candidate") || "" : "",
+  };
+}
+
+function jobsPath(jobId = "", candidateId = "") {
+  const params = new URLSearchParams();
+  if (jobId) params.set("job", jobId);
+  if (candidateId) params.set("candidate", candidateId);
+  const query = params.toString();
+  return `/jobs${query ? `?${query}` : ""}`;
+}
+
+function resumeDownloadName(candidate, filename) {
+  if (filename) return filename;
+  const slug = (candidate.candidateName || "candidate")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-|-$/g, "");
+  return `${slug || "candidate"}-resume`;
+}
+
+function saveBlob(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+async function readCachedResume(cacheKey) {
+  if (!("caches" in window)) return null;
+  try {
+    const cache = await window.caches.open(RESUME_PREVIEW_CACHE);
+    const cached = await cache.match(cacheKey);
+    return cached ? cached.blob() : null;
+  } catch {
+    return null;
+  }
+}
+
+async function writeCachedResume(cacheKey, blob, contentType) {
+  if (!("caches" in window)) return;
+  try {
+    const cache = await window.caches.open(RESUME_PREVIEW_CACHE);
+    await cache.put(cacheKey, new Response(blob, { headers: { "Content-Type": contentType } }));
+  } catch {
+    // CacheStorage is unavailable in some browsers and privacy modes.
+  }
+}
 
 function initials(name = "HR") {
   return name
@@ -151,11 +214,13 @@ function PageHeading({ eyebrow, title, description, action }) {
   );
 }
 
-export default function OutpostHRPage() {
-  const [view, setView] = useState("dashboard");
+export default function OutpostHRPage({ initialView = "dashboard" } = {}) {
+  const router = useRouter();
+  const [view, setView] = useState(() => readRouteState(initialView).view);
   const [workspace, setWorkspace] = useState(fallbackWorkspace);
-  const [selectedJobId, setSelectedJobId] = useState("");
-  const [expandedCandidateId, setExpandedCandidateId] = useState("");
+  const [selectedJobId, setSelectedJobId] = useState(() => readRouteState().jobId);
+  const [expandedCandidateId, setExpandedCandidateId] = useState(() => readRouteState().candidateId);
+  const [routeCandidateId, setRouteCandidateId] = useState(() => readRouteState().candidateId);
   const [minimumScore, setMinimumScore] = useState(0);
   const [query, setQuery] = useState("");
   const [timeFilter, setTimeFilter] = useState("all");
@@ -166,7 +231,39 @@ export default function OutpostHRPage() {
   const [scoring, setScoring] = useState(false);
   const [resumePreview, setResumePreview] = useState(null);
   const [resumeLoadingId, setResumeLoadingId] = useState("");
+  const [resumeDownloadId, setResumeDownloadId] = useState("");
   const [toast, setToast] = useState("");
+
+  function openDashboard() {
+    setView("dashboard");
+    setSelectedJobId("");
+    setExpandedCandidateId("");
+    setRouteCandidateId("");
+    router.push("/", { scroll: false });
+  }
+
+  function openJobs(jobId = "", candidateId = "") {
+    setView("jobs");
+    setSelectedJobId(jobId);
+    setExpandedCandidateId(candidateId);
+    setRouteCandidateId(candidateId);
+    router.push(jobsPath(jobId, candidateId), { scroll: false });
+  }
+
+  useEffect(() => {
+    function syncRouteState() {
+      const route = readRouteState();
+      setView(route.view);
+      setSelectedJobId(route.jobId);
+      setExpandedCandidateId(route.candidateId);
+      setRouteCandidateId(route.candidateId);
+    }
+
+    window.addEventListener("popstate", syncRouteState);
+    return () => {
+      window.removeEventListener("popstate", syncRouteState);
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -176,8 +273,6 @@ export default function OutpostHRPage() {
         if (!active) return;
         const data = payload.data || fallbackWorkspace;
         setWorkspace(data);
-        setSelectedJobId("");
-        setExpandedCandidateId("");
       })
       .catch(() => setToast("Backend unavailable. Start the OutpostHR API to load BambooHR jobs."))
       .finally(() => active && setLoading(false));
@@ -197,7 +292,7 @@ export default function OutpostHRPage() {
     let active = true;
     setCandidateLoading(true);
     setCandidateError("");
-    setExpandedCandidateId("");
+    setExpandedCandidateId(routeCandidateId || "");
 
     outpostHrApi
       .candidates(selectedJobId)
@@ -216,6 +311,7 @@ export default function OutpostHRPage() {
             ...candidates,
           ],
         }));
+        setExpandedCandidateId(routeCandidateId || "");
       })
       .catch((error) => {
         if (!active) return;
@@ -226,7 +322,7 @@ export default function OutpostHRPage() {
     return () => {
       active = false;
     };
-  }, [selectedJobId, loading]);
+  }, [selectedJobId, routeCandidateId, loading]);
 
   const selectedCandidates = useMemo(() => {
     const normalizedQuery = query.trim().toLowerCase();
@@ -321,30 +417,46 @@ export default function OutpostHRPage() {
   async function viewResume(candidate) {
     setResumeLoadingId(candidate.id);
     try {
-      const cacheKey = `${window.location.origin}/__outposthr_resume_cache/${candidate.id}`;
-      let blob = null;
-      if ("caches" in window) {
-        const cache = await window.caches.open(RESUME_PREVIEW_CACHE);
-        const cached = await cache.match(cacheKey);
-        if (cached) blob = await cached.blob();
+      const metadata = await outpostHrApi.resumePages(candidate.id);
+      const pageCount = metadata.data?.pageCount || 0;
+      if (!pageCount) {
+        throw new Error("This resume preview has no rendered pages.");
       }
-      if (!blob) {
-        const response = await outpostHrApi.resume(candidate.id);
-        blob = response.blob;
-        if ("caches" in window) {
-          const cache = await window.caches.open(RESUME_PREVIEW_CACHE);
-          await cache.put(cacheKey, new Response(blob, { headers: { "Content-Type": response.contentType } }));
+      const pageUrls = [];
+      for (let pageNumber = 1; pageNumber <= pageCount; pageNumber += 1) {
+        const cacheKey = `${window.location.origin}/__outposthr_resume_page/${candidate.id}/${pageNumber}`;
+        let blob = await readCachedResume(cacheKey);
+        if (!blob) {
+          const response = await outpostHrApi.resumePage(candidate.id, pageNumber);
+          blob = response.blob;
+          await writeCachedResume(cacheKey, blob, response.contentType);
         }
+        pageUrls.push(URL.createObjectURL(blob));
       }
       setResumePreview({
         candidate,
-        url: URL.createObjectURL(blob),
-        isPdf: blob.type === "application/pdf" || blob.type === "",
+        filename: metadata.data?.filename || "resume.pdf",
+        pageUrls,
       });
     } catch (error) {
       setToast(error instanceof Error ? error.message : "Could not open this candidate resume.");
     } finally {
       setResumeLoadingId("");
+    }
+  }
+
+  async function downloadResume(candidate) {
+    setResumeDownloadId(candidate.id);
+    try {
+      const response = await outpostHrApi.resumeDownload(candidate.id);
+      const cacheKey = `${window.location.origin}/__outposthr_resume_download/${candidate.id}`;
+      await writeCachedResume(cacheKey, response.blob, response.contentType);
+      saveBlob(response.blob, resumeDownloadName(candidate, response.filename));
+      setToast("Resume downloaded and stored in the local browser cache.");
+    } catch (error) {
+      setToast(error instanceof Error ? error.message : "Could not download this candidate resume.");
+    } finally {
+      setResumeDownloadId("");
     }
   }
 
@@ -369,7 +481,18 @@ export default function OutpostHRPage() {
           {navItems.map((item) => {
             const Icon = item.icon;
             return (
-              <button className={view === item.id ? "active" : ""} key={item.id} onClick={() => setView(item.id)} type="button">
+              <button
+                className={view === item.id ? "active" : ""}
+                key={item.id}
+                onClick={() => {
+                  if (item.id === "jobs") {
+                    openJobs(selectedJobId);
+                  } else {
+                    openDashboard();
+                  }
+                }}
+                type="button"
+              >
                 <Icon size={17} />
                 <span>{item.label}</span>
               </button>
@@ -419,7 +542,7 @@ export default function OutpostHRPage() {
               setExpandedCandidateId={setExpandedCandidateId}
               setMinimumScore={setMinimumScore}
               setQuery={setQuery}
-              setSelectedJobId={setSelectedJobId}
+              openJobs={openJobs}
               setSortMode={setSortMode}
               setTimeFilter={setTimeFilter}
               sortMode={sortMode}
@@ -430,9 +553,7 @@ export default function OutpostHRPage() {
           ) : (
             <DashboardView
               candidates={workspace.candidates}
-              selectedJob={selectedJob}
-              setSelectedJobId={setSelectedJobId}
-              setView={setView}
+              openJobs={openJobs}
               stats={stats}
               workspace={workspace}
             />
@@ -442,17 +563,19 @@ export default function OutpostHRPage() {
       {resumePreview ? (
         <ResumePreviewModal
           preview={resumePreview}
+          downloadResume={downloadResume}
           onClose={() => {
-            URL.revokeObjectURL(resumePreview.url);
+            resumePreview.pageUrls.forEach((url) => URL.revokeObjectURL(url));
             setResumePreview(null);
           }}
+          resumeDownloadId={resumeDownloadId}
         />
       ) : null}
     </div>
   );
 }
 
-function DashboardView({ candidates, selectedJob, setSelectedJobId, setView, stats, workspace }) {
+function DashboardView({ candidates, openJobs, stats, workspace }) {
   const priority = [...candidates]
     .filter((candidate) => candidate.analysis)
     .sort((a, b) => (b.analysis?.overallScore || 0) - (a.analysis?.overallScore || 0))
@@ -489,7 +612,7 @@ function DashboardView({ candidates, selectedJob, setSelectedJobId, setView, sta
               <h2>Best evidence surfaced from BambooHR.</h2>
               <p>Same Outpost queue styling, inverted for one job to many candidates.</p>
             </div>
-            <button onClick={() => setView("jobs")} type="button">
+            <button onClick={() => openJobs()} type="button">
               View all <ArrowRight size={14} />
             </button>
           </div>
@@ -507,10 +630,7 @@ function DashboardView({ candidates, selectedJob, setSelectedJobId, setView, sta
               <div className="priority-right">
                 <b><Zap size={12} /> {candidate.analysis?.overallScore}</b>
                 <button
-                  onClick={() => {
-                    setSelectedJobId(candidate.jobId);
-                    setView("jobs");
-                  }}
+                  onClick={() => openJobs(candidate.jobId, candidate.id)}
                   type="button"
                 >
                   Open <ArrowRight size={12} />
@@ -522,7 +642,7 @@ function DashboardView({ candidates, selectedJob, setSelectedJobId, setView, sta
               <Sparkles size={22} />
               <h3>No ranked candidates yet</h3>
               <p>Open Jobs & Applicants, choose a BambooHR job, and refresh ranking to surface the strongest candidates here.</p>
-              <Button onClick={() => setView("jobs")} variant="secondary">
+              <Button onClick={() => openJobs()} variant="secondary">
                 Open jobs <ArrowRight size={14} />
               </Button>
             </div>
@@ -561,7 +681,7 @@ function JobsView({
   setExpandedCandidateId,
   setMinimumScore,
   setQuery,
-  setSelectedJobId,
+  openJobs,
   setSortMode,
   setTimeFilter,
   sortMode,
@@ -588,7 +708,7 @@ function JobsView({
                 className="job-opening-card"
                 key={job.id}
                 onClick={() => {
-                  setSelectedJobId(job.id);
+                  openJobs(job.id);
                   setExpandedCandidateId("");
                   setMinimumScore(0);
                   setQuery("");
@@ -646,7 +766,7 @@ function JobsView({
         <label className="field-label">BAMBOOHR JOB</label>
         <div className="select-shell">
           <BriefcaseBusiness size={15} />
-          <select value={selectedJob.id} onChange={(event) => setSelectedJobId(event.target.value)}>
+          <select value={selectedJob.id} onChange={(event) => openJobs(event.target.value)}>
             {workspace.jobs.map((job) => (
               <option key={job.id} value={job.id}>{job.title}</option>
             ))}
@@ -706,7 +826,7 @@ function JobsView({
             <div className="heading-actions">
               <Button
                 onClick={() => {
-                  setSelectedJobId("");
+                  openJobs();
                   setExpandedCandidateId("");
                   setTimeFilter("all");
                 }}
@@ -780,14 +900,13 @@ function JobsView({
           </div>
         ) : candidates.length ? (
           <div className="job-list">
-            {candidates.map((candidate, index) => (
+            {candidates.map((candidate) => (
               <CandidateCard
                 candidate={candidate}
                 draftWriteback={draftWriteback}
                 expanded={candidate.id === expandedCandidateId}
                 key={candidate.id}
                 onToggle={() => setExpandedCandidateId(candidate.id === expandedCandidateId ? "" : candidate.id)}
-                rank={index + 1}
                 resumeLoadingId={resumeLoadingId}
                 viewResume={viewResume}
               />
@@ -810,7 +929,6 @@ function CandidateCard({
   draftWriteback,
   expanded,
   onToggle,
-  rank,
   resumeLoadingId,
   viewResume,
 }) {
@@ -845,7 +963,6 @@ function CandidateCard({
         </div>
         <div className="job-meta candidate-row-meta" />
         <div className="job-score-cell">
-          <span><Sparkles size={10} /> Rank #{rank}</span>
           <b className={`score-ring score-md score-${tone}`}>{score || "--"}</b>
         </div>
         <button
@@ -951,9 +1068,17 @@ function CandidateCard({
   );
 }
 
-function ResumePreviewModal({ preview, onClose }) {
+function ResumePreviewModal({ downloadResume, preview, onClose, resumeDownloadId }) {
   return (
-    <div className="profile-modal-backdrop" role="dialog" aria-modal="true" aria-label={`${preview.candidate.candidateName} resume preview`}>
+    <div
+      className="profile-modal-backdrop"
+      onClick={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+      role="dialog"
+      aria-modal="true"
+      aria-label={`${preview.candidate.candidateName} resume preview`}
+    >
       <section className="profile-modal resume-preview-modal card">
         <header>
           <div>
@@ -965,19 +1090,31 @@ function ResumePreviewModal({ preview, onClose }) {
           </button>
         </header>
         <div className="resume-preview-frame">
-          {preview.isPdf ? (
-            <iframe title={`${preview.candidate.candidateName} resume`} src={preview.url} />
+          {preview.pageUrls.length ? (
+            <div className="resume-page-stack" aria-label={`${preview.candidate.candidateName} resume preview pages`}>
+              {preview.pageUrls.map((url, index) => (
+                <figure className="resume-page-image" key={url}>
+                  <img alt={`${preview.candidate.candidateName} resume page ${index + 1}`} src={url} />
+                  {preview.pageUrls.length > 1 ? <figcaption>{index + 1}</figcaption> : null}
+                </figure>
+              ))}
+            </div>
           ) : (
             <div className="pdf-empty-state">
               <FileText size={24} />
-              <strong>Resume preview is not a PDF</strong>
-              <span>Use download/open to inspect this BambooHR attachment in the browser.</span>
+              <strong>Resume preview unavailable</strong>
+              <span>Download the PDF resume to inspect it locally.</span>
             </div>
           )}
         </div>
         <footer>
-          <Button variant="secondary" onClick={() => window.open(preview.url, "_blank", "noopener,noreferrer")}>
-            <Download size={15} /> Open resume
+          <Button
+            disabled={resumeDownloadId === preview.candidate.id}
+            onClick={() => downloadResume(preview.candidate)}
+            variant="secondary"
+          >
+            <Download size={15} />
+            {resumeDownloadId === preview.candidate.id ? "Downloading..." : "Download resume"}
           </Button>
           <Button onClick={onClose}>Done</Button>
         </footer>
