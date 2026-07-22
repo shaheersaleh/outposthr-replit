@@ -33,8 +33,8 @@
   const BAMBOO_LAST_EMAIL_COLUMN_WIDTH = 180;
   const BAMBOO_SCORE_COLUMN_WIDTH = 72;
   const BAMBOO_NATIVE_ACTION_COLUMN_WIDTH = 104;
-  const BAMBOO_STARTUP_STABLE_MS = 250;
-  const BAMBOO_STARTUP_MAX_WAIT_MS = 900;
+  const BAMBOO_STARTUP_STABLE_MS = 280;
+  const BAMBOO_STARTUP_MAX_WAIT_MS = 3000;
   const BAMBOO_MUTATION_DEBOUNCE_MS = 90;
 
   const root = document.createElement("section");
@@ -43,7 +43,8 @@
   let annotateTimer = 0;
   let startupAnnotationTimer = 0;
   let startupAnnotationGateOpen = !isBambooHiringPage();
-  const startupAnnotationStartedAt = performance.now();
+  let startupAnnotationStartedAt = performance.now();
+  let observedPathname = location.pathname;
 
   mountRoot();
   wireEvents();
@@ -57,6 +58,7 @@
   });
 
   const observer = new MutationObserver((mutations) => {
+    syncBambooRouteState();
     if (mutations.every((mutation) => isOutpostMutation(mutation.target))) return;
     if (shouldDelayStartupAnnotations()) {
       scheduleStartupAnnotation();
@@ -724,7 +726,7 @@
   function scheduleAnnotateBambooTables() {
     window.clearTimeout(annotateTimer);
     annotateTimer = window.setTimeout(() => {
-      annotateBambooTables({ force: true });
+      annotateBambooTables();
     }, BAMBOO_MUTATION_DEBOUNCE_MS);
   }
 
@@ -732,14 +734,31 @@
     return isBambooHiringPage() && !startupAnnotationGateOpen;
   }
 
+  function syncBambooRouteState() {
+    if (observedPathname === location.pathname) return;
+    observedPathname = location.pathname;
+    state.rankingSettingsOpen = false;
+    state.fixedPlacements.clear();
+    document.querySelectorAll(".oph-native-panel, .oph-rank-panel, .oph-ranked-panel").forEach((panel) => panel.remove());
+    clearBambooCandidateColumnLayout();
+    clearBambooCandidateAnnotations();
+    resetStartupAnnotationGate();
+  }
+
+  function resetStartupAnnotationGate() {
+    startupAnnotationGateOpen = !isBambooHiringPage();
+    startupAnnotationStartedAt = performance.now();
+    window.clearTimeout(startupAnnotationTimer);
+  }
+
   function scheduleStartupAnnotation() {
     window.clearTimeout(startupAnnotationTimer);
-    const elapsed = performance.now() - startupAnnotationStartedAt;
-    const remaining = BAMBOO_STARTUP_MAX_WAIT_MS - elapsed;
-    const delay = Math.max(0, Math.min(BAMBOO_STARTUP_STABLE_MS, remaining));
+    const remaining = BAMBOO_STARTUP_MAX_WAIT_MS - startupAnnotationElapsed();
+    const delay = remaining > 0
+      ? Math.min(BAMBOO_STARTUP_STABLE_MS, remaining)
+      : BAMBOO_STARTUP_STABLE_MS;
     startupAnnotationTimer = window.setTimeout(() => {
-      startupAnnotationGateOpen = true;
-      annotateBambooTables({ force: true });
+      annotateBambooTables();
     }, delay);
   }
 
@@ -755,8 +774,8 @@
     );
   }
 
-  function annotateBambooTables(options = {}) {
-    if (!options.force && shouldDelayStartupAnnotations()) {
+  function annotateBambooTables() {
+    if (shouldDelayStartupAnnotations() && !isBambooStartupReadyForOutpost()) {
       scheduleStartupAnnotation();
       return;
     }
@@ -779,6 +798,62 @@
     window.clearTimeout(startupAnnotationTimer);
   }
 
+  function isBambooStartupReadyForOutpost() {
+    if (!isBambooJobDetailPage()) return true;
+    if (!findTopJobActionToolbar()) return false;
+    if (isBambooCandidateTableVisible()) return true;
+    if (isBambooCandidatesTabActive() || isBambooCandidateSurfaceLoading()) return false;
+    if (isBambooJobDescriptionTabActive()) return true;
+    return startupWaitExceeded();
+  }
+
+  function startupWaitExceeded() {
+    return startupAnnotationElapsed() >= BAMBOO_STARTUP_MAX_WAIT_MS;
+  }
+
+  function startupAnnotationElapsed() {
+    return performance.now() - startupAnnotationStartedAt;
+  }
+
+  function isBambooCandidatesTabActive() {
+    return isBambooTabActive(/^Candidates(?:\s|\(|$)/i);
+  }
+
+  function isBambooJobDescriptionTabActive() {
+    return isBambooTabActive(/^Job Description(?:\s|$)/i);
+  }
+
+  function isBambooCandidateSurfaceLoading() {
+    const pageText = cleanText(document.body?.innerText || "");
+    return (
+      /\bNew\s*\(\d+\)/i.test(pageText) &&
+      /\bReviewed\s*\(\d+\)/i.test(pageText) &&
+      /\bSchedule Interview\s*\(\d+\)/i.test(pageText)
+    );
+  }
+
+  function isBambooTabActive(pattern) {
+    return visibleElements("a,button,[role='tab']")
+      .filter((element) => !root.contains(element))
+      .some((element) => pattern.test(cleanText(element.textContent)) && isActiveBambooTab(element));
+  }
+
+  function isActiveBambooTab(element) {
+    const selected = `${element.getAttribute("aria-selected") || ""} ${element.getAttribute("aria-current") || ""}`;
+    if (/\b(true|page|step|location)\b/i.test(selected)) return true;
+    const classes = `${element.className || ""} ${element.parentElement?.className || ""}`;
+    if (/\b(active|selected|current)\b/i.test(classes)) return true;
+    const style = getComputedStyle(element);
+    return isBambooGreenColor(style.color) || isBambooGreenColor(style.borderBottomColor);
+  }
+
+  function isBambooGreenColor(value) {
+    const match = String(value || "").match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/i);
+    if (!match) return false;
+    const [, red, green, blue] = match.map(Number);
+    return red <= 90 && green >= 90 && green > red * 1.25 && green > blue * 1.25;
+  }
+
   function ensureJobScoringPanel() {
     if (!isBambooJobDetailPage()) {
       document.querySelectorAll(".oph-native-panel").forEach((panel) => panel.remove());
@@ -798,6 +873,10 @@
     }
 
     const placement = findOutpostSettingsPlacement();
+    if (!placement) {
+      panel.remove();
+      return;
+    }
     placeOutpostControl(panel, placement);
 
     panel.dataset.ophJobId = job.id;
@@ -842,6 +921,10 @@
     }
 
     const placement = findRankButtonPlacement();
+    if (!placement) {
+      panel.remove();
+      return;
+    }
     placeOutpostControl(panel, placement);
     panel.classList.toggle("is-fixed", placement?.mode === "rank-fixed");
 
@@ -1290,7 +1373,7 @@
   }
 
   function findOutpostSettingsPlacement() {
-    return findTopJobActionToolbar() || fixedPlacementNearTopActions("settings-fixed") || fallbackOutpostControlPlacement("settings-fixed");
+    return findTopJobActionToolbar();
   }
 
   function findRankButtonPlacement() {
@@ -1321,8 +1404,7 @@
       .sort((left, right) => left.rect.top - right.rect.top || right.rect.width - left.rect.width)[0];
     if (actionToolbar) return placementFromToolbar(actionToolbar.element, actionToolbar.controls, { mode: "rank-toolbar" });
 
-    const target = findJobDetailPanelTarget();
-    return fallbackOutpostControlPlacement("fallback", target);
+    return null;
   }
 
   function findTopJobActionToolbar() {
