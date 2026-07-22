@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 from uuid import UUID
 
@@ -17,8 +16,7 @@ from .resume_schemas import ResumeDraft
 
 
 RESUME_DOCUMENT_PROJECTION = """
-  id, user_id AS "userId", source_upload_id AS "sourceUploadId", title,
-  full_name AS "fullName", category_key AS "categoryKey",
+  id, user_id AS "userId", title, full_name AS "fullName", category_key AS "categoryKey",
   category_label AS "categoryLabel", category_confidence AS "categoryConfidence",
   draft, latex_source AS "latexSource", revision, is_active AS "isActive",
   created_at AS "createdAt", updated_at AS "updatedAt"
@@ -179,8 +177,6 @@ async def upsert_resume_document(
     *,
     user_id: UUID,
     draft: ResumeDraft,
-    source_upload_id: UUID,
-    source_filename: str,
     full_name: str,
     classification: CategoryClassification,
 ) -> dict[str, Any]:
@@ -190,12 +186,11 @@ async def upsert_resume_document(
     cursor = await connection.execute(
         f"""
         INSERT INTO resume_documents (
-          user_id, source_upload_id, title, full_name, category_key,
+          user_id, title, full_name, category_key,
           category_label, category_confidence, classified_by, draft, latex_source
-        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
         ON CONFLICT (user_id, category_key) DO UPDATE
-        SET source_upload_id = EXCLUDED.source_upload_id,
-            title = EXCLUDED.title,
+        SET title = EXCLUDED.title,
             full_name = EXCLUDED.full_name,
             category_label = EXCLUDED.category_label,
             category_confidence = EXCLUDED.category_confidence,
@@ -208,7 +203,6 @@ async def upsert_resume_document(
         """,
         (
             user_id,
-            source_upload_id,
             title,
             safe_name,
             classification.category_key,
@@ -220,7 +214,6 @@ async def upsert_resume_document(
         ),
     )
     document = await cursor.fetchone()
-    document["sourceFilename"] = Path(source_filename).name
     return document
 
 

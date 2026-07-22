@@ -19,7 +19,9 @@ from xml.etree import ElementTree
 import httpx
 
 from ..config import Settings
+from ..onboarding.agent import parse_resume_with_agent
 from ..onboarding.parser import extract_pdf_text_result
+from ..onboarding.schemas import ProfileDraft
 from .schemas import (
     BambooHREndpoint,
     BambooHRJob,
@@ -41,6 +43,8 @@ class CandidateComparisonText:
     source: str
     status: str
     note: str
+    raw_text: str = ""
+    parsed_draft: dict[str, Any] | None = None
 
 
 BAMBOOHR_ATS_ENDPOINTS = [
@@ -335,6 +339,7 @@ async def bamboohr_candidates_for_job(
                 and downloaded_text.status == "failed"
             ):
                 comparison_text = downloaded_text
+        comparison_text = await _agent_parsed_comparison_text(comparison_text)
         applications.append(
             score_candidate(
                 _candidate_from_bamboohr(
@@ -490,6 +495,88 @@ def _rank_candidates(candidates: list[CandidateApplication]) -> list[CandidateAp
             candidate.applied_at,
         ),
         reverse=True,
+    )
+
+
+def _profile_draft_scoring_text(draft: ProfileDraft) -> str:
+    parts: list[str] = []
+    contact = draft.contact_info
+    if contact.full_name:
+        parts.append(contact.full_name)
+    if draft.summary:
+        parts.append(f"Summary: {draft.summary}")
+    for item in draft.work_experience:
+        heading = " ".join(
+            value
+            for value in (item.title, item.company, item.start_date, item.end_date)
+            if value
+        )
+        if heading:
+            parts.append(f"Experience: {heading}")
+        parts.extend(item.highlights)
+    for item in draft.projects:
+        project = " ".join(
+            value
+            for value in (item.name, item.role, item.description, " ".join(item.technologies))
+            if value
+        )
+        if project:
+            parts.append(f"Project: {project}")
+    for item in draft.education:
+        education = " ".join(
+            value
+            for value in (
+                item.institution,
+                item.degree,
+                item.field_of_study,
+                item.start_date,
+                item.end_date,
+                item.description,
+            )
+            if value
+        )
+        if education:
+            parts.append(f"Education: {education}")
+    if draft.skills:
+        parts.append(f"Skills: {', '.join(draft.skills)}")
+    for section in draft.additional_sections:
+        if section.items:
+            parts.append(f"{section.title}: {'; '.join(section.items)}")
+    return _strip_markup(" ".join(parts))
+
+
+async def _agent_parsed_comparison_text(
+    comparison_text: CandidateComparisonText,
+) -> CandidateComparisonText:
+    if comparison_text.status != "parsed" or not comparison_text.text.strip():
+        return comparison_text
+    try:
+        draft = await parse_resume_with_agent(comparison_text.text)
+    except Exception as exc:
+        return CandidateComparisonText(
+            text=comparison_text.text,
+            source=comparison_text.source,
+            status=comparison_text.status,
+            note=(
+                f"{comparison_text.note} Agent parser unavailable; "
+                f"using extracted resume text for scoring ({exc.__class__.__name__})."
+            )[:500],
+            raw_text=comparison_text.raw_text or comparison_text.text,
+            parsed_draft=comparison_text.parsed_draft,
+        )
+    structured_text = _profile_draft_scoring_text(draft)
+    if not structured_text:
+        return comparison_text
+    return CandidateComparisonText(
+        text=structured_text,
+        source=comparison_text.source,
+        status=comparison_text.status,
+        note=(
+            "Resume attachment was parsed by the profile agent and converted into "
+            "structured scoring text."
+        ),
+        raw_text=comparison_text.raw_text or comparison_text.text,
+        parsed_draft=draft.model_dump(mode="json", by_alias=True),
     )
 
 
@@ -1286,6 +1373,7 @@ def _candidate_from_bamboohr(
         resume_text_source=comparison_text.source,
         resume_parse_status=comparison_text.status,
         resume_parse_note=comparison_text.note,
+        resume_parsed_draft=comparison_text.parsed_draft,
         signals=[
             CandidateSignal(source="status", label="BambooHR status", value=current_status),
             CandidateSignal(source="comment", label="Comment count", value=f"{comment_count} comments"),

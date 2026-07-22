@@ -430,7 +430,6 @@ export default function OutpostHRPage() {
           ) : (
             <DashboardView
               candidates={workspace.candidates}
-              selectedJob={selectedJob}
               setSelectedJobId={setSelectedJobId}
               setView={setView}
               stats={stats}
@@ -452,7 +451,13 @@ export default function OutpostHRPage() {
   );
 }
 
-function DashboardView({ candidates, selectedJob, setSelectedJobId, setView, stats, workspace }) {
+function DashboardView({
+  candidates,
+  setSelectedJobId,
+  setView,
+  stats,
+  workspace,
+}) {
   const priority = [...candidates]
     .filter((candidate) => candidate.analysis)
     .sort((a, b) => (b.analysis?.overallScore || 0) - (a.analysis?.overallScore || 0))
@@ -820,6 +825,8 @@ function CandidateCard({
   const resume = resumeStatus(candidate);
   const comparisonLength = candidate.resumeTextLength || 0;
   const draft = candidate.draftComment;
+  const parsedDraft = candidate.resumeParsedDraft || candidate.resume_parsed_draft;
+  const [showParsedDraft, setShowParsedDraft] = useState(false);
 
   return (
     <article className={`card job-card job-${tone === "excellent" ? "cyan" : tone === "good" ? "violet" : "amber"} ${expanded ? "expanded" : ""}`}>
@@ -883,7 +890,27 @@ function CandidateCard({
                 <strong>{resume.label}</strong>
                 <span>{resumeSourceLabel(candidate.resumeTextSource)} · {comparisonLength} chars · {confidenceLabel(analysis.confidence)} confidence</span>
                 <p>{candidate.resumeParseNote}</p>
+                <Button
+                  className="parsed-resume-toggle"
+                  onClick={() => setShowParsedDraft((value) => !value)}
+                  variant="secondary"
+                >
+                  <FileText size={13} />
+                  {showParsedDraft ? "Hide parsed resume result" : "View parsed resume result"}
+                </Button>
               </div>
+              {showParsedDraft && parsedDraft ? (
+                <div className="parsed-resume-result">
+                  <span className="eyebrow">PARSED RESUME RESULT</span>
+                  <pre>{JSON.stringify(parsedDraft, null, 2)}</pre>
+                </div>
+              ) : null}
+              {showParsedDraft && !parsedDraft ? (
+                <div className="parsed-resume-empty">
+                  <AlertCircle size={14} />
+                  <span>No structured parsed draft is available for this candidate yet. Refresh this job after the candidate resume has been parsed by the agent.</span>
+                </div>
+              ) : null}
             </div>
             <div className="fit-evidence">
               <div className="fit-evidence-head">

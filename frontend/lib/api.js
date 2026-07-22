@@ -15,6 +15,7 @@ async function request(path, options = {}) {
   const timeout = timeoutController
     ? setTimeout(() => timeoutController.abort(), timeoutMs)
     : null;
+  const hasFormBody = typeof FormData !== "undefined" && fetchOptions.body instanceof FormData;
 
   try {
     const response = await fetch(`${API_URL}${path}`, {
@@ -24,7 +25,7 @@ async function request(path, options = {}) {
       signal: timeoutController?.signal || fetchOptions.signal,
       headers: {
         Accept: "application/json",
-        ...(fetchOptions.body ? { "Content-Type": "application/json" } : {}),
+        ...(fetchOptions.body && !hasFormBody ? { "Content-Type": "application/json" } : {}),
         ...fetchOptions.headers,
       },
     });

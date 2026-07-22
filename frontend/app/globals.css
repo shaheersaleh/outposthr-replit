@@ -347,6 +347,11 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 3px s
 .comparison-parsed { border-color: #d3e8de; background: var(--green-soft); }
 .comparison-partial { border-color: #f0ddbd; background: var(--amber-soft); }
 .comparison-missing, .comparison-failed { border-color: #f1cdc7; background: var(--red-soft); }
+.comparison-note .parsed-resume-toggle { margin-top: 10px; min-height: 31px; padding: 0 11px; border-radius: 9px; font-size: 9px; }
+.parsed-resume-result { margin-top: 12px; }
+.parsed-resume-result pre { max-height: 300px; overflow: auto; margin: 8px 0 0; border: 1px solid var(--border); border-radius: 12px; background: #111827; color: #edf2ff; padding: 12px; font: 9px/1.5 var(--font-geist-mono), monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+.parsed-resume-empty { margin-top: 12px; border: 1px solid rgba(176, 116, 27, .22); border-radius: 12px; background: var(--amber-soft); color: #8a5b12; padding: 10px 12px; display: flex; align-items: flex-start; gap: 8px; font-size: 10px; line-height: 1.45; }
+.parsed-resume-empty svg { flex: 0 0 auto; margin-top: 1px; }
 .fit-evidence { min-width: 0; }
 .fit-evidence-head { min-height: 30px; display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .detail-grid .fit-evidence-head .button { min-height: 29px; padding: 0 10px; border: 1px solid var(--border-strong); border-radius: 9px; background: #fff; color: var(--purple); font-size: 9px; }

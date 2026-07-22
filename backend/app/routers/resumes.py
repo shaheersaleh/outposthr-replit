@@ -13,11 +13,9 @@ from ..auth.context import require_current_user_id
 from ..database import get_connection
 from ..errors import AppError, not_found
 from ..models import ApiModel
-from ..onboarding.schemas import ProfileDraft
 from ..resume_categories import (
     CATEGORY_LABELS,
     classify_category,
-    classify_resume_profile,
     normalize_category_key,
     resume_draft_text,
     score_resume_for_job,
@@ -36,11 +34,9 @@ from ..resume_documents import (
     discard_tailoring_session,
     list_resume_documents,
     owned_resume_document,
-    profile_draft_to_resume_draft,
     save_job_matches,
     update_resume_document,
     update_tailoring_session,
-    upsert_resume_document,
 )
 from ..resume_schemas import ResumeDraft
 from .resume_tailoring import (
@@ -264,40 +260,7 @@ async def _ensure_resume_library(
     if await existing.fetchone():
         return []
 
-    # Backfill users whose onboarding was finalized before resume_documents existed.
-    cursor = await connection.execute(
-        """
-        SELECT id, original_filename, parsed_draft
-        FROM resume_uploads
-        WHERE user_id = %s AND finalized_at IS NOT NULL AND parsed_draft IS NOT NULL
-        ORDER BY finalized_at DESC
-        LIMIT 1
-        """,
-        (user_id,),
-    )
-    upload = await cursor.fetchone()
-    if not upload:
-        return []
-    profile = ProfileDraft.model_validate(upload["parsed_draft"])
-    classification = await asyncio.to_thread(
-        classify_resume_profile, profile, request_id
-    )
-    draft = profile_draft_to_resume_draft(
-        profile,
-        account_email=email,
-        source_reference=f"resume-upload:{upload['id']}",
-    )
-    candidate_name = profile.contact_info.full_name or full_name
-    await upsert_resume_document(
-        connection,
-        user_id=user_id,
-        draft=draft,
-        source_upload_id=upload["id"],
-        source_filename=upload["original_filename"],
-        full_name=candidate_name,
-        classification=classification,
-    )
-    return await list_resume_documents(connection, user_id)
+    return []
 
 
 @router.get("/resumes")
@@ -311,113 +274,6 @@ async def list_resumes(user_id: UUID, connection: Connection, request: Request):
         request_id=getattr(request.state, "request_id", "-"),
     )
     return {"data": documents}
-
-
-@router.get("/resume-uploads")
-async def list_resume_uploads(
-    user_id: UUID, connection: Connection, request: Request
-):
-    require_current_user_id(request, user_id)
-    cursor = await connection.execute(
-        """
-        SELECT upload.id, upload.original_filename AS filename,
-          upload.size_bytes AS "sizeBytes", upload.status, upload.progress,
-          upload.error_message AS "errorMessage",
-          upload.finalized_at AS "finalizedAt", upload.created_at AS "createdAt",
-          upload.updated_at AS "updatedAt", document.id AS "resumeId",
-          document.title AS "resumeTitle",
-          document.category_label AS "categoryLabel",
-          coalesce(document.is_active, false) AS "resumeActive"
-        FROM resume_uploads upload
-        LEFT JOIN LATERAL (
-          SELECT id, title, category_label, is_active
-          FROM resume_documents
-          WHERE user_id = upload.user_id AND source_upload_id = upload.id
-          ORDER BY updated_at DESC
-          LIMIT 1
-        ) document ON true
-        WHERE upload.user_id = %s
-        ORDER BY upload.created_at DESC
-        """,
-        (user_id,),
-    )
-    return {"data": await cursor.fetchall()}
-
-
-@router.delete(
-    "/resume-uploads/{upload_id}",
-    status_code=status.HTTP_204_NO_CONTENT,
-)
-async def remove_resume_upload(
-    user_id: UUID,
-    upload_id: UUID,
-    connection: Connection,
-    request: Request,
-) -> Response:
-    require_current_user_id(request, user_id)
-    cursor = await connection.execute(
-        """
-        SELECT upload.id, document.id AS resume_id, document.is_active
-        FROM resume_uploads upload
-        LEFT JOIN resume_documents document
-          ON document.user_id = upload.user_id
-         AND document.source_upload_id = upload.id
-        WHERE upload.id = %s AND upload.user_id = %s
-        FOR UPDATE OF upload
-        """,
-        (upload_id, user_id),
-    )
-    upload = await cursor.fetchone()
-    if not upload:
-        raise not_found("Resume upload")
-    if upload["resume_id"] and upload["is_active"]:
-        await deactivate_resume_document(
-            connection,
-            user_id=user_id,
-            resume_id=upload["resume_id"],
-        )
-    await connection.execute(
-        "DELETE FROM resume_uploads WHERE id = %s AND user_id = %s",
-        (upload_id, user_id),
-    )
-    return Response(status_code=status.HTTP_204_NO_CONTENT)
-
-
-@router.get("/resume-uploads/{upload_id}/file")
-async def get_resume_upload_file(
-    user_id: UUID,
-    upload_id: UUID,
-    connection: Connection,
-    request: Request,
-) -> Response:
-    require_current_user_id(request, user_id)
-    cursor = await connection.execute(
-        """
-        SELECT original_filename, content_type, file_content
-        FROM resume_uploads
-        WHERE id = %s AND user_id = %s
-        """,
-        (upload_id, user_id),
-    )
-    upload = await cursor.fetchone()
-    if not upload:
-        raise not_found("Resume upload")
-    if upload["file_content"] is None:
-        raise AppError(
-            404,
-            "original_resume_unavailable",
-            "The original uploaded PDF is not available for this resume. Re-upload it to preserve the original format.",
-        )
-    filename = str(upload["original_filename"]).replace('"', "")
-    return Response(
-        content=bytes(upload["file_content"]),
-        media_type=upload["content_type"] or "application/pdf",
-        headers={
-            "Cache-Control": "private, no-store",
-            "Content-Disposition": f'inline; filename="{filename}"',
-            "X-Content-Type-Options": "nosniff",
-        },
-    )
 
 
 @router.get("/resumes/{resume_id}")
