@@ -818,21 +818,66 @@
 }
 
 .oph-bamboo-candidate-row:not(tr) {
-  padding-right: max(230px, 12%) !important;
+  padding-right: max(280px, 14%) !important;
 }
 
 .oph-bamboo-last-email-header,
 .oph-bamboo-last-email-cell {
-  flex: 0 1 190px !important;
-  max-width: 190px !important;
-  min-width: 120px !important;
+  flex: 0 1 118px !important;
+  max-width: 118px !important;
+  min-width: 88px !important;
   overflow: hidden !important;
-  width: 190px !important;
+  text-overflow: ellipsis !important;
+  white-space: nowrap !important;
+  width: 118px !important;
+}
+
+.oph-bamboo-last-email-cell {
+  color: inherit;
+  font-size: inherit;
+  line-height: inherit;
+}
+
+.oph-bamboo-last-email-cell br {
+  display: none !important;
+}
+
+.oph-bamboo-last-email-cell > * {
+  display: inline !important;
+  white-space: nowrap !important;
+}
+
+.oph-bamboo-last-email-cell > *:not(:first-child)::before {
+  content: " ";
 }
 
 .oph-bamboo-last-email-header *,
 .oph-bamboo-last-email-cell * {
   max-width: 100% !important;
+  overflow: hidden !important;
+  text-overflow: ellipsis !important;
+  white-space: nowrap !important;
+}
+
+.oph-bamboo-last-email-cell * {
+  vertical-align: baseline !important;
+}
+
+.oph-bamboo-last-email-cell [class*="badge" i],
+.oph-bamboo-last-email-cell [class*="pill" i] {
+  max-width: 64px !important;
+}
+
+.oph-bamboo-last-email-cell button,
+.oph-bamboo-last-email-cell [role="button"] {
+  max-width: 72px !important;
+  min-width: 0 !important;
+  padding-left: 6px !important;
+  padding-right: 6px !important;
+}
+
+.oph-bamboo-last-email-cell svg {
+  flex: 0 0 auto !important;
 }
 
 .oph-bamboo-row-actions {

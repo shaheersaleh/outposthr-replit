@@ -1594,7 +1594,7 @@
   function lastEmailColumnPlacement() {
     const label = visibleElements("div,span,th,td")
       .filter((element) => !root.contains(element))
-      .find((element) => cleanText(element.textContent) === "Last Email");
+      .find((element) => /^Last Email\b/i.test(cleanText(element.textContent)));
     if (!label) return null;
 
     let row = label.parentElement;
@@ -1656,7 +1656,7 @@
     if (!row.dataset.ophOriginalGridTemplateColumns) {
       row.dataset.ophOriginalGridTemplateColumns = row.style.gridTemplateColumns || "__unset__";
     }
-    columns[index] = "minmax(120px, 190px)";
+    columns[index] = "minmax(88px, 118px)";
     row.style.gridTemplateColumns = columns.join(" ");
   }
 
