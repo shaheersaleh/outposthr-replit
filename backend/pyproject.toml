@@ -20,6 +20,7 @@ dependencies = [
   "pydantic-ai-slim[google,groq,openai]==2.11.0",
   "pydantic-settings==2.14.2",
   "python-multipart==0.0.31",
+  "pypdfium2==5.12.1",
   "reportlab==4.4.6",
   "weasyprint==66.0",
 ]

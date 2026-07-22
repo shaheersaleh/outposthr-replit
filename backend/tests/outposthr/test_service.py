@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from io import BytesIO
-import shutil
+import importlib.util
 import unittest
 from unittest.mock import patch
 import zipfile
@@ -72,9 +72,15 @@ class OutpostHRServiceTests(unittest.TestCase):
         self.assertEqual(candidate.resume_parse_status, "parsed")
         self.assertEqual(candidate.resume_text_source, "bamboohr_attachment")
         self.assertEqual(scored.analysis.confidence, "high")
-        self.assertIn("parsed resume", scored.analysis.matched_resume_evidence[0])
         self.assertTrue(
-            any("Python APIs" in question for question in scored.analysis.interview_questions)
+            any(
+                assessment.status in {"matched", "partial"}
+                and any("Python APIs" in evidence for evidence in assessment.evidence)
+                for assessment in scored.analysis.requirement_assessments
+            )
+        )
+        self.assertTrue(
+            any("python api development" in question for question in scored.analysis.interview_questions)
         )
 
     def test_candidate_without_resume_uses_application_text_with_limitations(self) -> None:
@@ -209,8 +215,8 @@ class OutpostHRServiceTests(unittest.TestCase):
             self.assertEqual(_find_office_converter(), "/usr/bin/libreoffice")
 
     def test_resume_pdf_preview_pages_render_to_png(self) -> None:
-        if not shutil.which("pdftoppm"):
-            self.skipTest("pdftoppm is not installed")
+        if not importlib.util.find_spec("pypdfium2"):
+            self.skipTest("pypdfium2 is not installed")
 
         pdf = _text_to_pdf_preview("Built Python APIs with PostgreSQL.", "resume.txt")
 

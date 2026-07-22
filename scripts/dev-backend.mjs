@@ -79,7 +79,7 @@ function ensureBackendVenv() {
   if (!shouldInstall) {
     const result = spawnSync(
       venvPython,
-      ["-c", "import app, outpost_db, fastapi, psycopg"],
+      ["-c", "import app, outpost_db, fastapi, psycopg, pypdfium2"],
       {
         cwd: repoRoot,
         shell: false,

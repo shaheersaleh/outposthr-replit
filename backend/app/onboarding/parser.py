@@ -11,6 +11,7 @@ from typing import Iterable
 
 from pypdf import PdfReader
 
+from ..pdf_rendering import render_pdf_pages_to_png
 from .schemas import (
     ContactInfoDraft,
     AdditionalSectionDraft,
@@ -158,36 +159,17 @@ def _pdftotext_text(content: bytes) -> str:
 
 
 def _ocr_text(content: bytes, page_count: int) -> str:
-    renderer = shutil.which("pdftoppm")
     tesseract = shutil.which("tesseract")
-    if not renderer or not tesseract or page_count > 10:
+    if not tesseract or page_count > 10:
         return ""
     with TemporaryDirectory(prefix="outpost-pdf-ocr-") as directory:
         root = Path(directory)
-        pdf_path = root / "resume.pdf"
-        image_prefix = root / "page"
-        pdf_path.write_bytes(content)
-        rendered = subprocess.run(
-            [
-                renderer,
-                "-png",
-                "-r",
-                "240",
-                "-f",
-                "1",
-                "-l",
-                str(page_count),
-                str(pdf_path),
-                str(image_prefix),
-            ],
-            capture_output=True,
-            check=False,
-            timeout=60,
-        )
-        if rendered.returncode != 0:
+        try:
+            image_paths = render_pdf_pages_to_png(content, root, dpi=240, max_pages=10)
+        except RuntimeError:
             return ""
         pages: list[str] = []
-        for image_path in sorted(root.glob("page-*.png")):
+        for image_path in image_paths:
             recognized = subprocess.run(
                 [tesseract, str(image_path), "stdout", "-l", "eng", "--psm", "3"],
                 capture_output=True,

@@ -26,6 +26,7 @@ from ..config import Settings
 from ..onboarding.agent import parse_resume_with_agent
 from ..onboarding.parser import extract_pdf_text_result
 from ..onboarding.schemas import ProfileDraft
+from ..pdf_rendering import render_pdf_pages_to_png
 from .schemas import (
     BambooHREndpoint,
     BambooHRJob,
@@ -840,10 +841,6 @@ def _render_pdf_preview_pages(application_id: int, pdf: bytes) -> list[Path]:
     if not pdf.startswith(b"%PDF"):
         raise RuntimeError("Resume preview is not a PDF.")
 
-    renderer = shutil.which("pdftoppm")
-    if not renderer:
-        raise RuntimeError("PDF page renderer is unavailable. Install poppler-utils.")
-
     digest = hashlib.sha256(pdf).hexdigest()
     page_dir = _resume_page_cache_dir(application_id)
     meta_path = page_dir / "pages.json"
@@ -872,29 +869,7 @@ def _render_pdf_preview_pages(application_id: int, pdf: bytes) -> list[Path]:
 
     with TemporaryDirectory(prefix="outposthr-resume-pages-") as directory:
         root = Path(directory)
-        pdf_path = root / "resume.pdf"
-        prefix = root / "page"
-        pdf_path.write_bytes(pdf)
-        completed = subprocess.run(
-            [
-                renderer,
-                "-png",
-                "-r",
-                "160",
-                "-f",
-                "1",
-                "-l",
-                str(page_count),
-                str(pdf_path),
-                str(prefix),
-            ],
-            capture_output=True,
-            check=False,
-            timeout=45,
-        )
-        if completed.returncode != 0:
-            raise RuntimeError("Could not render resume PDF pages.")
-        rendered_pages = sorted(root.glob("page-*.png"))
+        rendered_pages = render_pdf_pages_to_png(pdf, root, dpi=160, max_pages=20)
         if len(rendered_pages) != page_count:
             raise RuntimeError("Resume PDF page render was incomplete.")
         cached_pages: list[Path] = []
