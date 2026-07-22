@@ -1254,7 +1254,7 @@
   }
 
   function findOutpostSettingsPlacement() {
-    return fixedPlacementNearTopActions("settings-fixed") || fallbackOutpostControlPlacement("settings-fixed");
+    return findTopJobActionToolbar() || fixedPlacementNearTopActions("settings-fixed") || fallbackOutpostControlPlacement("settings-fixed");
   }
 
   function findRankButtonPlacement() {
@@ -1293,8 +1293,8 @@
     const controls = topJobActionControls();
     if (!controls.length) return null;
 
-    const targetControl = settingsAnchorControl(controls);
-    const toolbar = compactToolbarElementForControl(targetControl) || compactToolbarElementForControl(controls[0]);
+    const targetControl = controls[0];
+    const toolbar = compactToolbarElementForControl(targetControl);
     if (!toolbar) return fixedPlacementBesideControl(controls[0], "settings-fixed");
 
     return {
