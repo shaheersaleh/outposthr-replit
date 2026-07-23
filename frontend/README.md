@@ -1,4 +1,4 @@
-﻿# OutpostHR Frontend
+# OutpostHR Frontend
 
 This is the optional Next.js dashboard for OutpostHR. The browser extension is the primary BambooHR in-page experience; this frontend gives a local or hosted dashboard view over the same OutpostHR API.
 

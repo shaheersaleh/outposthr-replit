@@ -1,4 +1,4 @@
-﻿# OutpostHR Deployment
+# OutpostHR Deployment
 
 The browser extension should talk to a hosted API, not to a local machine.
 Supabase stores the database rows and encrypted BambooHR integrations. The Python

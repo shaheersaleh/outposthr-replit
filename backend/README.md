@@ -1,4 +1,4 @@
-﻿# OutpostHR API
+# OutpostHR API
 
 OutpostHR is a FastAPI service for BambooHR-native candidate scoring. It supports the browser extension and the optional Next.js dashboard by exposing BambooHR workspace, job, candidate, resume preview, scoring, and draft writeback endpoints.
 

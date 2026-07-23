@@ -1,4 +1,4 @@
-﻿# OutpostHR database
+# OutpostHR database
 
 This directory owns forward-only PostgreSQL migrations for OutpostHR. Application code must not create or alter tables at runtime.
 
