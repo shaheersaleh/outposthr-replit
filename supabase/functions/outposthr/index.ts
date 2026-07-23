@@ -67,6 +67,11 @@ type ScoreWeights = {
   signals: number;
 };
 
+type GeminiScoreAttempt = {
+  candidate: Candidate | null;
+  fallbackReason: string;
+};
+
 Deno.serve(async (request) => {
   if (request.method === "OPTIONS") {
     return new Response(null, { status: 204, headers: CORS_HEADERS });
@@ -466,15 +471,16 @@ async function scoreCandidate(
   job: BambooJob,
   weights?: ScoreWeights,
 ): Promise<Candidate> {
-  const geminiScored = await scoreCandidateWithGemini(candidate, job, weights);
-  if (geminiScored) return geminiScored;
-  return scoreCandidateDeterministically(candidate, job, weights);
+  const geminiAttempt = await scoreCandidateWithGemini(candidate, job, weights);
+  if (geminiAttempt.candidate) return geminiAttempt.candidate;
+  return scoreCandidateDeterministically(candidate, job, weights, geminiAttempt.fallbackReason);
 }
 
 function scoreCandidateDeterministically(
   candidate: Candidate,
   job: BambooJob,
   weights?: ScoreWeights,
+  fallbackReason = "",
 ): Candidate {
   const text = candidate.resumeText.toLowerCase();
   const requirements = job.requirements;
@@ -537,8 +543,11 @@ function scoreCandidateDeterministically(
       matchedResumeEvidence: matched.map((item) => item.label),
       missingJobRequirements: missing.map((item) => item.label),
       risksOrConcerns: missing.slice(0, 3).map((item) => `Confirm ${item.label}.`),
-      limitations: ["Supabase Edge MVP uses BambooHR application fields and does not render resume attachments."],
-      signalSummary: `${overallScore}/100 fallback match based on BambooHR application text.`,
+      limitations: [
+        fallbackReason ? `Gemini fallback reason: ${fallbackReason}` : "",
+        "Supabase Edge fallback uses BambooHR application fields and does not render resume attachments.",
+      ].filter(Boolean),
+      signalSummary: `${overallScore}/100 fallback match based on BambooHR application text${fallbackReason ? ` (${fallbackReason})` : ""}.`,
       suggestedNextAction: overallScore >= 75 ? "Advance with focused follow-up." : "Review evidence before advancing.",
       interviewQuestions: missing.slice(0, 4).map((item) => `What experience proves ${item.label.toLowerCase()}?`),
     },
@@ -549,38 +558,55 @@ async function scoreCandidateWithGemini(
   candidate: Candidate,
   job: BambooJob,
   weights?: ScoreWeights,
-): Promise<Candidate | null> {
+): Promise<GeminiScoreAttempt> {
   const apiKey = Deno.env.get("GEMINI_API_KEY");
-  if (!apiKey || !candidate.resumeText.trim()) return null;
+  if (!apiKey) return { candidate: null, fallbackReason: "GEMINI_API_KEY is not visible to the Edge Function" };
+  if (!candidate.resumeText.trim()) return { candidate: null, fallbackReason: "no BambooHR application text available" };
 
-  const model = Deno.env.get("GEMINI_MODEL") || "gemini-2.5-flash";
-  const response = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        contents: [
-          {
-            role: "user",
-            parts: [{ text: geminiScoringPrompt(candidate, job) }],
+  const model = Deno.env.get("GEMINI_MODEL") || "gemini-3.1-flash-lite";
+  let response: Response;
+  try {
+    response = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          contents: [
+            {
+              role: "user",
+              parts: [{ text: geminiScoringPrompt(candidate, job) }],
+            },
+          ],
+          generationConfig: {
+            temperature: 0.15,
+            responseMimeType: "application/json",
           },
-        ],
-        generationConfig: {
-          temperature: 0.15,
-          responseMimeType: "application/json",
-        },
-      }),
-    },
-  );
-  if (!response.ok) return null;
+        }),
+      },
+    );
+  } catch (error) {
+    return {
+      candidate: null,
+      fallbackReason: `Gemini network error: ${error instanceof Error ? error.message : "unknown error"}`,
+    };
+  }
+  if (!response.ok) {
+    const payload = await response.json().catch(() => ({}));
+    return {
+      candidate: null,
+      fallbackReason: `Gemini HTTP ${response.status}: ${geminiErrorMessage(payload)}`,
+    };
+  }
 
   const payload = await response.json().catch(() => ({}));
   const text = payload?.candidates?.[0]?.content?.parts?.[0]?.text;
-  if (typeof text !== "string" || !text.trim()) return null;
+  if (typeof text !== "string" || !text.trim()) {
+    return { candidate: null, fallbackReason: "Gemini returned no text" };
+  }
 
   const parsed = parseJsonObject(text);
-  if (!parsed) return null;
+  if (!parsed) return { candidate: null, fallbackReason: "Gemini returned invalid JSON" };
 
   const requirementAssessments = normalizeRequirementAssessments(
     parsed.requirementAssessments,
@@ -613,10 +639,11 @@ async function scoreCandidateWithGemini(
   );
 
   return {
-    ...candidate,
-    resumeParseNote:
-      "Gemini assessed BambooHR application fields through the Supabase Edge backend.",
-    analysis: {
+    candidate: {
+      ...candidate,
+      resumeParseNote:
+        "Gemini assessed BambooHR application fields through the Supabase Edge backend.",
+      analysis: {
       overallScore,
       band: scoreBand(overallScore),
       confidence: "medium",
@@ -640,8 +667,21 @@ async function scoreCandidateWithGemini(
         stringValue(parsed.suggestedNextAction) ||
         (overallScore >= 75 ? "Advance with focused follow-up." : "Review evidence before advancing."),
       interviewQuestions: listOfStrings(parsed.interviewQuestions).slice(0, 4),
+      },
     },
+    fallbackReason: "",
   };
+}
+
+function geminiErrorMessage(payload: unknown): string {
+  if (isRecord(payload)) {
+    const errorValue = payload.error;
+    if (isRecord(errorValue) && typeof errorValue.message === "string") {
+      return errorValue.message.slice(0, 220);
+    }
+    if (typeof payload.message === "string") return payload.message.slice(0, 220);
+  }
+  return "request failed";
 }
 
 function weightedScore(

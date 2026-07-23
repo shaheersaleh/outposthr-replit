@@ -57,7 +57,7 @@ Add:
 ```dotenv
 OUTPOSTHR_INTEGRATION_SECRET=your_long_secret
 GEMINI_API_KEY=your_google_gemini_api_key
-GEMINI_MODEL=gemini-2.5-flash
+GEMINI_MODEL=gemini-3.1-flash-lite
 ```
 
 Supabase already provides `SUPABASE_URL` and service/secret keys to Edge
