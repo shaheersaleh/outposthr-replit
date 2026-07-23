@@ -2,9 +2,21 @@
   "manifest_version": 3,
   "name": "OutpostHR for BambooHR",
   "version": "0.1.0",
-  "description": "Candidate scoring and resume review inside BambooHR Hiring.",
+  "description": "Rank BambooHR applicants with AI-assisted fit evidence, interview questions, and hiring recommendations.",
+  "icons": {
+    "16": "logofinal.png",
+    "32": "logofinal.png",
+    "48": "logofinal.png",
+    "128": "logofinal.png"
+  },
   "action": {
-    "default_title": "OutpostHR for BambooHR"
+    "default_title": "OutpostHR for BambooHR",
+    "default_icon": {
+      "16": "logofinal.png",
+      "32": "logofinal.png",
+      "48": "logofinal.png",
+      "128": "logofinal.png"
+    }
   },
   "permissions": ["downloads", "storage"],
   "host_permissions": [
