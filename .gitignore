@@ -6,3 +6,4 @@ backend/.tools/
 .frontend*.log
 .outposthr-cache/
 backend/.outposthr-cache/
+output/

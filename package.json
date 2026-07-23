@@ -13,6 +13,8 @@
     "check:extension": "node --check extension/background.js && node --check extension/content.js",
     "check:python": "python3 -m compileall -q backend/app db/outpost_db",
     "db:migrate": "cd db && ../backend/.venv/bin/python -m outpost_db.migrate",
-    "db:status": "cd db && ../backend/.venv/bin/python -m outpost_db.status"
+    "db:status": "cd db && ../backend/.venv/bin/python -m outpost_db.status",
+    "edge:deploy": "npx supabase functions deploy outposthr --project-ref sfzsirqmaasxmyubhmuo --use-api",
+    "extension:package": "node scripts/package-extension.mjs"
   }
 }
