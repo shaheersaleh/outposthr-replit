@@ -48,6 +48,14 @@ type Candidate = {
   analysis?: Record<string, unknown>;
 };
 
+type ScoreWeights = {
+  resume: number;
+  required: number;
+  preferred: number;
+  rating: number;
+  signals: number;
+};
+
 Deno.serve(async (request) => {
   if (request.method === "OPTIONS") {
     return new Response(null, { status: 204, headers: CORS_HEADERS });
@@ -119,7 +127,8 @@ Deno.serve(async (request) => {
     if (scoreMatch && request.method === "POST") {
       const integration = await requireIntegration(request);
       const job = await findJob(integration, decodeURIComponent(scoreMatch[1]));
-      const candidates = await bambooCandidates(integration, job);
+      const weights = normalizeWeights(await request.json().catch(() => ({})));
+      const candidates = await bambooCandidates(integration, job, weights);
       return json({
         data: {
           scoreRun: {
@@ -337,7 +346,11 @@ async function findJob(integration: Integration, jobId: string): Promise<BambooJ
   return job;
 }
 
-async function bambooCandidates(integration: Integration, job: BambooJob): Promise<Candidate[]> {
+async function bambooCandidates(
+  integration: Integration,
+  job: BambooJob,
+  weights?: ScoreWeights,
+): Promise<Candidate[]> {
   const payload = await bambooGet(integration, "/api/v1/applicant_tracking/applications", {
     jobId: job.bambooJobId,
     applicationStatus: "ALL",
@@ -349,7 +362,7 @@ async function bambooCandidates(integration: Integration, job: BambooJob): Promi
       integration,
       `/api/v1/applicant_tracking/applications/${summary.id}`,
     );
-    candidates.push(scoreCandidate(candidateFromBamboo(summary, detail, job), job));
+    candidates.push(scoreCandidate(candidateFromBamboo(summary, detail, job), job, weights));
   }
   return candidates.sort(
     (left, right) =>
@@ -436,17 +449,39 @@ function candidateFromBamboo(
   };
 }
 
-function scoreCandidate(candidate: Candidate, job: BambooJob): Candidate {
+function scoreCandidate(candidate: Candidate, job: BambooJob, weights?: ScoreWeights): Candidate {
   const text = candidate.resumeText.toLowerCase();
   const requirements = job.requirements;
   const matched = requirements.filter((requirement) =>
     requirement.keywords.some((keyword) => text.includes(keyword.toLowerCase())),
   );
   const missing = requirements.filter((requirement) => !matched.includes(requirement));
-  const requirementScore = Math.round((matched.length / Math.max(1, requirements.length)) * 100);
+  const required = requirements.filter((requirement) => requirement.importance !== "preferred");
+  const preferred = requirements.filter((requirement) => requirement.importance === "preferred");
+  const matchedRequired = matched.filter((requirement) => requirement.importance !== "preferred");
+  const matchedPreferred = matched.filter((requirement) => requirement.importance === "preferred");
+  const requiredScore = Math.round((matchedRequired.length / Math.max(1, required.length)) * 100);
+  const preferredScore = preferred.length
+    ? Math.round((matchedPreferred.length / preferred.length) * 100)
+    : 0;
+  const requirementScore = requirements.length
+    ? Math.round((matched.length / requirements.length) * 100)
+    : 0;
   const ratingScore = candidate.rating ? candidate.rating * 20 : 50;
+  const resumeScore = candidate.resumeText ? 55 : 0;
+  const signalsScore = candidate.status ? 50 : 0;
   const overallScore = candidate.resumeText
-    ? Math.round(requirementScore * 0.75 + ratingScore * 0.25)
+    ? weightedScore(
+        weights,
+        {
+          resume: resumeScore,
+          required: requiredScore,
+          preferred: preferredScore,
+          rating: ratingScore,
+          signals: signalsScore,
+        },
+        Math.round(requirementScore * 0.75 + ratingScore * 0.25),
+      )
     : 20;
   const band = overallScore >= 75 ? "strong" : overallScore >= 55 ? "qualified" : overallScore >= 35 ? "review" : "low";
   return {
@@ -482,6 +517,39 @@ function scoreCandidate(candidate: Candidate, job: BambooJob): Candidate {
       interviewQuestions: missing.slice(0, 4).map((item) => `What experience proves ${item.label.toLowerCase()}?`),
     },
   };
+}
+
+function weightedScore(
+  weights: ScoreWeights | undefined,
+  components: ScoreWeights,
+  fallback: number,
+): number {
+  if (!weights) return fallback;
+  const total = Object.values(weights).reduce((sum, value) => sum + value, 0);
+  if (!total) return fallback;
+  return Math.round(
+    Object.entries(weights).reduce(
+      (sum, [key, weight]) => sum + components[key as keyof ScoreWeights] * weight,
+      0,
+    ) / total,
+  );
+}
+
+function normalizeWeights(value: unknown): ScoreWeights | undefined {
+  if (!isRecord(value)) return undefined;
+  const weights: ScoreWeights = {
+    resume: boundedWeight(value.resume, 50),
+    required: boundedWeight(value.required, 35),
+    preferred: boundedWeight(value.preferred, 15),
+    rating: boundedWeight(value.rating, 0),
+    signals: boundedWeight(value.signals, 0),
+  };
+  return Object.values(weights).some((item) => item > 0) ? weights : undefined;
+}
+
+function boundedWeight(value: unknown, fallback: number): number {
+  const numberValue = Number(value);
+  return Number.isFinite(numberValue) ? Math.max(0, Math.min(100, numberValue)) : fallback;
 }
 
 function requirementsFromText(text: string): Array<{ label: string; importance: string; keywords: string[] }> {
