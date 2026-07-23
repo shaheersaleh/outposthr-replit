@@ -11,7 +11,8 @@ The Edge Function supports the core BambooHR extension flow:
 - store the API key encrypted in Supabase
 - list BambooHR jobs
 - list candidates for a job
-- rank candidates with a lightweight deterministic scorer
+- rank candidates with Gemini when `GEMINI_API_KEY` is configured
+- fall back to a lightweight deterministic scorer if Gemini is unavailable
 - create local OutpostHR draft records for extension UX
 
 The Edge MVP does not do Python-only features:
@@ -55,6 +56,8 @@ Add:
 
 ```dotenv
 OUTPOSTHR_INTEGRATION_SECRET=your_long_secret
+GEMINI_API_KEY=your_google_gemini_api_key
+GEMINI_MODEL=gemini-2.5-flash
 ```
 
 Supabase already provides `SUPABASE_URL` and service/secret keys to Edge

@@ -48,6 +48,17 @@ type Candidate = {
   analysis?: Record<string, unknown>;
 };
 
+type RequirementAssessment = {
+  name: string;
+  normalizedName: string;
+  category: string;
+  importance: string;
+  status: string;
+  sourceText: string;
+  evidence: string[];
+  rationale: string;
+};
+
 type ScoreWeights = {
   resume: number;
   required: number;
@@ -362,7 +373,8 @@ async function bambooCandidates(
       integration,
       `/api/v1/applicant_tracking/applications/${summary.id}`,
     );
-    candidates.push(scoreCandidate(candidateFromBamboo(summary, detail, job), job, weights));
+    const candidate = candidateFromBamboo(summary, detail, job);
+    candidates.push(await scoreCandidate(candidate, job, weights));
   }
   return candidates.sort(
     (left, right) =>
@@ -449,7 +461,21 @@ function candidateFromBamboo(
   };
 }
 
-function scoreCandidate(candidate: Candidate, job: BambooJob, weights?: ScoreWeights): Candidate {
+async function scoreCandidate(
+  candidate: Candidate,
+  job: BambooJob,
+  weights?: ScoreWeights,
+): Promise<Candidate> {
+  const geminiScored = await scoreCandidateWithGemini(candidate, job, weights);
+  if (geminiScored) return geminiScored;
+  return scoreCandidateDeterministically(candidate, job, weights);
+}
+
+function scoreCandidateDeterministically(
+  candidate: Candidate,
+  job: BambooJob,
+  weights?: ScoreWeights,
+): Candidate {
   const text = candidate.resumeText.toLowerCase();
   const requirements = job.requirements;
   const matched = requirements.filter((requirement) =>
@@ -512,9 +538,108 @@ function scoreCandidate(candidate: Candidate, job: BambooJob, weights?: ScoreWei
       missingJobRequirements: missing.map((item) => item.label),
       risksOrConcerns: missing.slice(0, 3).map((item) => `Confirm ${item.label}.`),
       limitations: ["Supabase Edge MVP uses BambooHR application fields and does not render resume attachments."],
-      signalSummary: `${overallScore}/100 Edge MVP match based on BambooHR application text.`,
+      signalSummary: `${overallScore}/100 fallback match based on BambooHR application text.`,
       suggestedNextAction: overallScore >= 75 ? "Advance with focused follow-up." : "Review evidence before advancing.",
       interviewQuestions: missing.slice(0, 4).map((item) => `What experience proves ${item.label.toLowerCase()}?`),
+    },
+  };
+}
+
+async function scoreCandidateWithGemini(
+  candidate: Candidate,
+  job: BambooJob,
+  weights?: ScoreWeights,
+): Promise<Candidate | null> {
+  const apiKey = Deno.env.get("GEMINI_API_KEY");
+  if (!apiKey || !candidate.resumeText.trim()) return null;
+
+  const model = Deno.env.get("GEMINI_MODEL") || "gemini-2.5-flash";
+  const response = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        contents: [
+          {
+            role: "user",
+            parts: [{ text: geminiScoringPrompt(candidate, job) }],
+          },
+        ],
+        generationConfig: {
+          temperature: 0.15,
+          responseMimeType: "application/json",
+        },
+      }),
+    },
+  );
+  if (!response.ok) return null;
+
+  const payload = await response.json().catch(() => ({}));
+  const text = payload?.candidates?.[0]?.content?.parts?.[0]?.text;
+  if (typeof text !== "string" || !text.trim()) return null;
+
+  const parsed = parseJsonObject(text);
+  if (!parsed) return null;
+
+  const requirementAssessments = normalizeRequirementAssessments(
+    parsed.requirementAssessments,
+    job.requirements,
+  );
+  const matched = requirementAssessments.filter((item) => item.status === "matched");
+  const missing = requirementAssessments.filter((item) => item.status !== "matched");
+  const skillsScore = boundedScore(parsed.skillsScore, matchedPercent(matched, requirementAssessments, 50));
+  const experienceScore = boundedScore(parsed.experienceScore, 50);
+  const roleScore = boundedScore(parsed.roleAlignmentScore, skillsScore);
+  const educationScore = boundedScore(parsed.educationScore, 50);
+  const overallScore = weightedScore(
+    weights,
+    {
+      resume: Math.round((experienceScore + roleScore) / 2),
+      required: matchedPercent(
+        matched.filter((item) => item.importance !== "preferred"),
+        requirementAssessments.filter((item) => item.importance !== "preferred"),
+        skillsScore,
+      ),
+      preferred: matchedPercent(
+        matched.filter((item) => item.importance === "preferred"),
+        requirementAssessments.filter((item) => item.importance === "preferred"),
+        0,
+      ),
+      rating: candidate.rating ? candidate.rating * 20 : 50,
+      signals: candidate.status ? 50 : 0,
+    },
+    boundedScore(parsed.overallScore, skillsScore),
+  );
+
+  return {
+    ...candidate,
+    resumeParseNote:
+      "Gemini assessed BambooHR application fields through the Supabase Edge backend.",
+    analysis: {
+      overallScore,
+      band: scoreBand(overallScore),
+      confidence: "medium",
+      dimensionScores: [
+        { name: "Skills", score: skillsScore, rationale: stringValue(parsed.skillsRationale) || "Gemini assessed requirement evidence." },
+        { name: "Experience", score: experienceScore, rationale: stringValue(parsed.experienceRationale) || "Gemini assessed experience evidence." },
+        { name: "Role", score: roleScore, rationale: stringValue(parsed.roleRationale) || "Gemini assessed role alignment." },
+        { name: "Education", score: educationScore, rationale: stringValue(parsed.educationRationale) || "Gemini assessed education evidence." },
+      ],
+      requirementAssessments,
+      matchedResumeEvidence: matched.map((item) => item.name).slice(0, 6),
+      missingJobRequirements: missing.map((item) => item.name),
+      risksOrConcerns: listOfStrings(parsed.risksOrConcerns).slice(0, 5),
+      limitations: [
+        "Supabase Edge backend uses BambooHR application fields; resume attachment rendering remains local-backend only.",
+      ],
+      signalSummary:
+        stringValue(parsed.signalSummary) ||
+        `${overallScore}/100 Gemini-assisted match based on BambooHR application text.`,
+      suggestedNextAction:
+        stringValue(parsed.suggestedNextAction) ||
+        (overallScore >= 75 ? "Advance with focused follow-up." : "Review evidence before advancing."),
+      interviewQuestions: listOfStrings(parsed.interviewQuestions).slice(0, 4),
     },
   };
 }
@@ -552,13 +677,185 @@ function boundedWeight(value: unknown, fallback: number): number {
   return Number.isFinite(numberValue) ? Math.max(0, Math.min(100, numberValue)) : fallback;
 }
 
+function geminiScoringPrompt(candidate: Candidate, job: BambooJob): string {
+  return `You are scoring a BambooHR applicant for a hiring team.
+
+Return only valid JSON with this exact shape:
+{
+  "overallScore": 0-100,
+  "skillsScore": 0-100,
+  "experienceScore": 0-100,
+  "roleAlignmentScore": 0-100,
+  "educationScore": 0-100,
+  "skillsRationale": "short sentence",
+  "experienceRationale": "short sentence",
+  "roleRationale": "short sentence",
+  "educationRationale": "short sentence",
+  "requirementAssessments": [
+    {
+      "name": "requirement name",
+      "importance": "required or preferred",
+      "status": "matched, partial, missing, or not_applicable",
+      "evidence": ["short application-text evidence"],
+      "rationale": "short sentence"
+    }
+  ],
+  "risksOrConcerns": ["short concern"],
+  "signalSummary": "short hiring summary",
+  "suggestedNextAction": "short next action",
+  "interviewQuestions": ["question"]
+}
+
+Use only the BambooHR application text as evidence. Do not invent facts.
+
+Job:
+Title: ${job.title}
+Department: ${job.department}
+Location: ${job.location}
+Description:
+${job.description.slice(0, 6000)}
+
+Known requirements:
+${job.requirements.map((item) => `- ${item.label} (${item.importance})`).join("\n")}
+
+Candidate application:
+Status: ${candidate.status}
+Rating: ${candidate.rating ?? "not rated"}
+Application text:
+${candidate.resumeText.slice(0, 6000)}
+`;
+}
+
+function parseJsonObject(value: string): Record<string, unknown> | null {
+  try {
+    const parsed = JSON.parse(value);
+    return isRecord(parsed) ? parsed : null;
+  } catch {
+    const match = value.match(/\{[\s\S]*\}/);
+    if (!match) return null;
+    try {
+      const parsed = JSON.parse(match[0]);
+      return isRecord(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+}
+
+function normalizeRequirementAssessments(
+  value: unknown,
+  fallbackRequirements: BambooJob["requirements"],
+): RequirementAssessment[] {
+  const items = Array.isArray(value) ? value.filter(isRecord) : [];
+  const assessments = items
+    .map((item) => {
+      const name = cleanText(stringValue(item.name));
+      if (!isUsefulRequirement(name)) return null;
+      const status = normalizedRequirementStatus(item.status);
+      return {
+        name,
+        normalizedName: name.toLowerCase(),
+        category: "responsibility",
+        importance: normalizedImportance(item.importance),
+        status,
+        sourceText: name,
+        evidence: listOfStrings(item.evidence).slice(0, 3),
+        rationale: cleanText(stringValue(item.rationale)) || "Gemini assessed this requirement.",
+      } satisfies RequirementAssessment;
+    })
+    .filter((item): item is RequirementAssessment => Boolean(item));
+  if (assessments.length) return assessments.slice(0, 12);
+  return fallbackRequirements.map((requirement) => ({
+    name: requirement.label,
+    normalizedName: requirement.label.toLowerCase(),
+    category: "responsibility",
+    importance: requirement.importance,
+    status: "missing",
+    sourceText: requirement.label,
+    evidence: [],
+    rationale: "No clear application text evidence was found.",
+  }));
+}
+
+function normalizedRequirementStatus(value: unknown): string {
+  const status = stringValue(value).toLowerCase();
+  return ["matched", "partial", "missing", "not_applicable"].includes(status)
+    ? status
+    : "missing";
+}
+
+function normalizedImportance(value: unknown): string {
+  return stringValue(value).toLowerCase() === "preferred" ? "preferred" : "required";
+}
+
+function boundedScore(value: unknown, fallback: number): number {
+  const numberValue = Number(value);
+  return Number.isFinite(numberValue)
+    ? Math.round(Math.max(0, Math.min(100, numberValue)))
+    : fallback;
+}
+
+function matchedPercent(
+  matched: RequirementAssessment[],
+  total: RequirementAssessment[],
+  fallback: number,
+): number {
+  if (!total.length) return fallback;
+  return Math.round((matched.length / total.length) * 100);
+}
+
+function scoreBand(score: number): string {
+  if (score >= 75) return "strong";
+  if (score >= 55) return "qualified";
+  if (score >= 35) return "review";
+  return "low";
+}
+
+function listOfStrings(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.map((item) => cleanText(stringValue(item))).filter(Boolean);
+}
+
 function requirementsFromText(text: string): Array<{ label: string; importance: string; keywords: string[] }> {
-  const words = [...new Set(cleanText(text).toLowerCase().match(/[a-z][a-z0-9+#.-]{2,}/g) || [])]
+  const phrases = candidateRequirementPhrases(text).slice(0, 8);
+  return phrases.length
+    ? phrases.map((phrase) => ({
+        label: titleCase(phrase),
+        importance: "required",
+        keywords: phraseKeywords(phrase),
+      }))
+    : [{ label: "Relevant role experience", importance: "required", keywords: ["experience"] }];
+}
+
+function candidateRequirementPhrases(text: string): string[] {
+  const sections = cleanText(text)
+    .split(/(?:requirements?|qualifications?|responsibilities|what you.?ll do|you will|must have|nice to have)[:\s-]*/i)
+    .flatMap((section) => section.split(/[.;\n\r•]+/))
+    .map((section) => cleanRequirementPhrase(section))
+    .filter(isUsefulRequirement);
+  return [...new Set(sections)];
+}
+
+function cleanRequirementPhrase(value: string): string {
+  const words = cleanText(value)
+    .toLowerCase()
+    .replace(/^[\d.)\-\s]+/, "")
+    .split(/\s+/)
     .filter((word) => !STOP_WORDS.has(word))
     .slice(0, 8);
-  return words.length
-    ? words.map((word) => ({ label: titleCase(word), importance: "required", keywords: [word] }))
-    : [{ label: "Relevant role experience", importance: "required", keywords: ["experience"] }];
+  return words.join(" ");
+}
+
+function isUsefulRequirement(value: string): boolean {
+  const words = value.toLowerCase().split(/\s+/).filter(Boolean);
+  if (words.length < 2) return false;
+  if (words.every((word) => STOP_WORDS.has(word))) return false;
+  return words.some((word) => word.length >= 4 && !STOP_WORDS.has(word));
+}
+
+function phraseKeywords(value: string): string[] {
+  const words = value.toLowerCase().split(/\s+/).filter((word) => !STOP_WORDS.has(word));
+  return [value.toLowerCase(), ...words.slice(0, 5)];
 }
 
 function comparisonText(detail: Record<string, unknown>): string {
@@ -629,4 +926,18 @@ const STOP_WORDS = new Set([
   "team",
   "work",
   "experience",
+  "about",
+  "mission",
+  "simple",
+  "people",
+  "want",
+  "sets",
+  "set",
+  "company",
+  "business",
+  "including",
+  "provide",
+  "ability",
+  "skills",
+  "strong",
 ]);
