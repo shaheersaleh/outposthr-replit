@@ -19,7 +19,7 @@ def main() -> None:
     config = uvicorn.Config(
         "app.main:app",
         host=os.getenv("API_HOST", "127.0.0.1"),
-        port=int(os.getenv("API_PORT", "4000")),
+        port=int(os.getenv("PORT", os.getenv("API_PORT", "4000"))),
         loop="asyncio",
         reload=False,
     )

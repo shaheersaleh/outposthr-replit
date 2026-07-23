@@ -48,3 +48,6 @@ Check migration status with:
   personalized scores off the shared `jobs` row.
 - `user_job_fit_score_tasks` is the lightweight queue that lets job discovery trigger
   automatic scoring without blocking the scrape request.
+- `outposthr_integrations` stores active BambooHR client integrations by normalized
+  BambooHR company domain. BambooHR API keys are encrypted with `pgp_sym_encrypt`
+  and decrypted by the backend with `OUTPOSTHR_INTEGRATION_SECRET`.

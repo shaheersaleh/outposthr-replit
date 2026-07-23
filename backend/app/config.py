@@ -31,6 +31,9 @@ class Settings(BaseSettings):
     bamboohr_oauth_redirect_uri: str | None = Field(
         default=None, validation_alias="BAMBOOHR_OAUTH_REDIRECT_URI"
     )
+    outposthr_integration_secret: str | None = Field(
+        default=None, validation_alias="OUTPOSTHR_INTEGRATION_SECRET"
+    )
     db_pool_max: int = Field(default=10, ge=1, le=100, validation_alias="DB_POOL_MAX")
     log_level: str = Field(default="info", validation_alias="LOG_LEVEL")
     job_scrape_max_queries: int = Field(

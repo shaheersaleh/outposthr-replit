@@ -11,6 +11,8 @@ class RouteRegistrationTests(unittest.TestCase):
         required_operations = {
             ("/api/v1/health/live", "get"),
             ("/api/v1/health/ready", "get"),
+            ("/api/v1/outposthr/integrations/bamboohr/current", "get"),
+            ("/api/v1/outposthr/integrations/bamboohr", "post"),
             ("/api/v1/outposthr/workspace", "get"),
             ("/api/v1/outposthr/jobs", "get"),
             ("/api/v1/outposthr/jobs/{job_id}/candidates", "get"),

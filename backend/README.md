@@ -53,6 +53,29 @@ URLs are documented in `app/auth/README.md`.
 
 Database migrations are intentionally separate from FastAPI startup and are owned by `../db`.
 
+## Supabase deployment and BambooHR clients
+
+Use Supabase for Postgres/Auth/Storage, but keep this FastAPI service deployed as
+a Python API. Supabase Edge Functions run on Deno/TypeScript, while this backend
+depends on FastAPI, Playwright, PDF rendering, and Python AI/PDF packages.
+
+For deployment, set `DATABASE_URL` to the Supabase Postgres connection string and
+set `OUTPOSTHR_INTEGRATION_SECRET` to a long random secret. The OutpostHR
+BambooHR routes resolve the client from the extension's
+`X-OutpostHR-BambooHR-Host` header, then load that client's encrypted API key
+from `outposthr_integrations`. `BAMBOOHR_COMPANY_DOMAIN` and `BAMBOOHR_API_KEY`
+are now only a local fallback for one matching BambooHR host.
+
+The browser extension works on any `*.bamboohr.com` workspace. When a workspace
+has not been connected yet, the extension shows a setup form where an authorized
+BambooHR user can paste an API key. The backend validates that key against the
+current BambooHR subdomain, encrypts it with `pgp_sym_encrypt`, and stores it in
+`outposthr_integrations`. From then on, every extension request for that BambooHR
+company resolves the stored integration by hostname.
+
+Manual SQL inserts are no longer needed for normal onboarding. They are still
+useful for admin/debug setup if you want to seed a client directly.
+
 ## Job fit scoring API
 
 Fit scoring is authenticated and user-scoped. It first selects the closest active

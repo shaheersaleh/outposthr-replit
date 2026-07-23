@@ -6,6 +6,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 
 from .config import get_settings
+from .database import create_pool
 from .errors import register_exception_handlers
 from .outposthr import router as outposthr_router
 from .routers import health
@@ -25,7 +26,16 @@ logging.basicConfig(
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     app.state.integration_mode = settings.outposthr_integration_mode
-    yield
+    app.state.db = None
+    if settings.database_url:
+        pool = create_pool(settings)
+        await pool.open()
+        app.state.db = pool
+    try:
+        yield
+    finally:
+        if app.state.db is not None:
+            await app.state.db.close()
 
 
 app = FastAPI(

@@ -30,8 +30,15 @@ through Python/package-managed dependencies.
 4. Load this `extension` folder as an unpacked/temporary extension.
 5. Open a BambooHR Hiring page and use the injected OutpostHR card.
 
-The extension defaults to `http://localhost:4000`. The injected card has an API
-field if the backend runs somewhere else.
+The extension defaults to `http://localhost:4000` for local development. In real
+use, set the injected card's API field to the hosted OutpostHR backend URL, such
+as `https://outposthr-api.onrender.com`. Every API request includes the current
+BambooHR hostname so the hosted backend can load the matching client integration
+from Supabase/Postgres.
+
+The manifest currently allows HTTPS backend calls broadly so the unpacked
+extension can point at any deployed API host during testing. Tighten
+`host_permissions` to the final production API domain before publishing.
 
 ## Browser Notes
 

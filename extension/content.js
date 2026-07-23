@@ -11,6 +11,9 @@
     loading: true,
     jobLoading: false,
     scoring: false,
+    integrationConnecting: false,
+    integrationApiKey: "",
+    integrationNeeded: false,
     error: "",
     notice: "",
     toast: "",
@@ -99,6 +102,7 @@
       if (action === "toggle") togglePanel();
       if (action === "refresh") await loadWorkspace({ force: true });
       if (action === "save-api") await saveApiBase();
+      if (action === "connect-bamboohr") await connectBambooHR();
       if (action === "toggle-ranking-settings") toggleRankingSettings(id || currentSelectedJobId());
       if (action === "save-weights") saveWeights(id || currentSelectedJobId());
       if (action === "view-candidates") await viewCandidates(id || currentSelectedJobId());
@@ -123,6 +127,9 @@
       if (input.matches("[data-oph-input='minimum-score']")) {
         state.minimumScore = Number(input.value || 0);
         render();
+      }
+      if (input.matches("[data-oph-input='integration-api-key']")) {
+        state.integrationApiKey = input.value;
       }
       if (input.matches("[data-oph-weight]")) {
         updateWeightInput(input);
@@ -164,11 +171,13 @@
   async function loadWorkspace() {
     state.loading = true;
     state.error = "";
+    state.integrationNeeded = false;
     render();
     try {
       const payload = await apiJson("/api/v1/outposthr/workspace");
       const workspace = payload.data || {};
       state.dataMode = "backend";
+      state.integrationNeeded = false;
       state.notice = "";
       state.workspace = workspace;
       state.jobs = workspace.jobs || [];
@@ -197,6 +206,7 @@
           state.panelOpen = false;
         }
         state.error = "";
+        state.integrationNeeded = true;
         state.notice = `${errorMessage(error)} Showing the job openings visible on this BambooHR page until backend credentials are connected.`;
         if (!state.selectedJobId) {
           state.selectedJobId = inferJobFromBambooUrl() || "";
@@ -205,9 +215,48 @@
         state.dataMode = "backend";
         state.notice = "";
         state.error = errorMessage(error);
+        state.integrationNeeded = isIntegrationSetupError(error);
       }
     } finally {
       state.loading = false;
+      render();
+      annotateBambooTables();
+    }
+  }
+
+  async function connectBambooHR() {
+    const apiKey = state.integrationApiKey.trim();
+    if (!apiKey) {
+      state.error = "Paste a BambooHR API key to connect this workspace.";
+      state.integrationNeeded = true;
+      render();
+      annotateBambooTables();
+      return;
+    }
+    state.integrationConnecting = true;
+    state.error = "";
+    state.notice = "";
+    render();
+    annotateBambooTables();
+    try {
+      await apiJson("/api/v1/outposthr/integrations/bamboohr", {
+        method: "POST",
+        body: JSON.stringify({
+          companyDomain: currentBambooHRHost(),
+          apiKey,
+        }),
+      });
+      state.integrationApiKey = "";
+      state.integrationNeeded = false;
+      showToast("BambooHR workspace connected.");
+      await loadWorkspace({ force: true });
+    } catch (error) {
+      state.integrationNeeded = true;
+      state.error = errorMessage(error);
+      render();
+      annotateBambooTables();
+    } finally {
+      state.integrationConnecting = false;
       render();
       annotateBambooTables();
     }
@@ -355,6 +404,7 @@
       const response = await sendMessage({
         type: "outposthr:download",
         path: `/api/v1/outposthr/applications/${encodeURIComponent(candidateId)}/resume/download`,
+        options: withBambooContext(),
         filename: `${slug(candidate.candidateName)}-resume.pdf`,
       });
       if (response.dataUrl) {
@@ -437,12 +487,27 @@
       ${state.toast ? `<button class="oph-toast" type="button">${escapeHtml(state.toast)}</button>` : ""}
       ${state.notice ? `<div class="oph-warning">${escapeHtml(state.notice)}</div>` : ""}
       ${state.error ? `<div class="oph-error">${escapeHtml(state.error)}</div>` : ""}
+      ${renderIntegrationSetup()}
       <div class="oph-metrics">
         <article><strong>${stats.jobs}</strong><span>Open jobs</span></article>
         <article><strong>${stats.candidates}</strong><span>Scored candidates</span></article>
         <article><strong>${stats.strong}</strong><span>Strong matches</span></article>
       </div>
       ${state.loading ? renderLoading() : state.selectedJobId ? renderJobDetail() : renderJobsTable()}
+    `;
+  }
+
+  function renderIntegrationSetup() {
+    if (!state.integrationNeeded || !currentBambooHRHost()) return "";
+    return `
+      <form class="oph-connect-card" data-oph-connect-form>
+        <strong>Connect this BambooHR workspace</strong>
+        <span>${escapeHtml(currentBambooHRHost())}</span>
+        <input data-oph-input="integration-api-key" type="password" autocomplete="off" placeholder="BambooHR API key" value="${escapeAttr(state.integrationApiKey)}" />
+        <button class="oph-primary" data-oph-action="connect-bamboohr" type="button" ${state.integrationConnecting ? "disabled" : ""}>
+          ${state.integrationConnecting ? "Connecting..." : "Connect BambooHR"}
+        </button>
+      </form>
     `;
   }
 
@@ -1322,6 +1387,7 @@
             <small>Adjust scoring weights for this BambooHR job.</small>
           </div>
           ${status ? `<div class="oph-native-alert ${state.error ? "is-error" : ""}">${escapeHtml(status)}</div>` : ""}
+          ${renderIntegrationSetup()}
           <div class="oph-weight-grid">
             ${weightControls(weights)}
           </div>
@@ -2217,7 +2283,7 @@
     const response = await sendMessage({
       type: "outposthr:api-json",
       path,
-      options,
+      options: withBambooContext(options),
     });
     return response.data;
   }
@@ -2226,9 +2292,26 @@
     const response = await sendMessage({
       type: "outposthr:api-binary",
       path,
-      options,
+      options: withBambooContext(options),
     });
     return response.data;
+  }
+
+  function withBambooContext(options = {}) {
+    const host = currentBambooHRHost();
+    if (!host) return options;
+    return {
+      ...options,
+      headers: {
+        ...(options.headers || {}),
+        "X-OutpostHR-BambooHR-Host": host,
+      },
+    };
+  }
+
+  function currentBambooHRHost() {
+    const hostname = location.hostname.toLowerCase();
+    return hostname.endsWith(".bamboohr.com") ? hostname : "";
   }
 
   function sendMessage(message) {
@@ -2405,5 +2488,11 @@
 
   function errorMessage(error) {
     return error instanceof Error ? error.message : "OutpostHR could not complete the request.";
+  }
+
+  function isIntegrationSetupError(error) {
+    return /No active OutpostHR BambooHR integration|workspace can be connected|BambooHR live mode requires/i.test(
+      errorMessage(error),
+    );
   }
 })();

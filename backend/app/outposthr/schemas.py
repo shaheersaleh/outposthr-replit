@@ -158,6 +158,11 @@ class DraftWritebackRequest(ApiModel):
     bamboo_status_id: int | None = None
 
 
+class BambooHRIntegrationSetupRequest(ApiModel):
+    company_domain: str = Field(default="", max_length=120)
+    api_key: str = Field(min_length=1, max_length=500)
+
+
 class DraftWritebackRecord(ApiModel):
     id: str
     application_id: str

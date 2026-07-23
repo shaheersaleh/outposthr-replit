@@ -23,6 +23,6 @@ async def readiness(request: Request):
         "data": {
             "status": "ready",
             "integrationMode": getattr(request.app.state, "integration_mode", "demo"),
-            "databaseRequired": False,
+            "databaseConnected": getattr(request.app.state, "db", None) is not None,
         }
     }

@@ -1769,7 +1769,7 @@ class BambooHRClient:
     def __init__(self, settings: Settings):
         if not settings.bamboohr_company_domain or not settings.bamboohr_api_key:
             raise RuntimeError(
-                "BambooHR live mode requires BAMBOOHR_COMPANY_DOMAIN and BAMBOOHR_API_KEY in backend/.env"
+                "BambooHR live mode requires a configured BambooHR integration for this client"
             )
         company_domain = settings.bamboohr_company_domain.removeprefix("https://").removesuffix("/")
         self.base_url = (

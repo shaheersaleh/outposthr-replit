@@ -13,7 +13,13 @@ from fastapi.testclient import TestClient
 import httpx
 
 from app.main import app
-from app.outposthr.router import _bamboohr_status_error
+from app.config import Settings
+from app.outposthr.integrations import (
+    BambooHRIntegration,
+    normalize_bamboohr_company_domain,
+    settings_for_bamboohr_integration,
+)
+from app.outposthr.router import _bamboohr_status_error, resolve_outposthr_settings
 from app.outposthr.schemas import BambooHRJob, CandidateApplication, CandidateSignal, JobRequirement
 from app.outposthr.service import (
     BambooHRClient,
@@ -63,7 +69,31 @@ class OutpostHRServiceTests(unittest.TestCase):
 
         self.assertEqual(mapped.status_code, 401)
         self.assertEqual(mapped.detail["code"], "bamboohr_unauthorized")
-        self.assertIn("BAMBOOHR_API_KEY", mapped.detail["message"])
+        self.assertIn("matching OutpostHR BambooHR integration", mapped.detail["message"])
+
+    def test_bamboohr_domains_are_normalized_for_integration_lookup(self) -> None:
+        self.assertEqual(
+            normalize_bamboohr_company_domain("https://CEOULTRAS.bamboohr.com/hiring/jobs"),
+            "ceoultras",
+        )
+        self.assertEqual(normalize_bamboohr_company_domain("ceoultras"), "ceoultras")
+        self.assertEqual(normalize_bamboohr_company_domain("ceoultras.bamboohr.com"), "ceoultras")
+
+    def test_integration_credentials_override_global_bamboohr_settings(self) -> None:
+        settings = Settings(
+            OUTPOSTHR_INTEGRATION_MODE="bamboohr",
+            BAMBOOHR_COMPANY_DOMAIN="ceoultras",
+            BAMBOOHR_API_KEY="local-key",
+        )
+
+        resolved = settings_for_bamboohr_integration(
+            settings,
+            BambooHRIntegration(company_domain="acme", api_key="stored-key"),
+        )
+
+        self.assertEqual(resolved.outposthr_integration_mode, "bamboohr")
+        self.assertEqual(resolved.bamboohr_company_domain, "acme")
+        self.assertEqual(resolved.bamboohr_api_key, "stored-key")
 
     def test_candidate_with_parsed_resume_text_gets_high_confidence(self) -> None:
         candidate = _candidate_from_bamboohr(
@@ -557,6 +587,14 @@ class OutpostHRResumeHookTests(unittest.IsolatedAsyncioTestCase):
 
 
 class OutpostHRRouteTests(unittest.TestCase):
+    def setUp(self) -> None:
+        app.dependency_overrides[resolve_outposthr_settings] = lambda: Settings(
+            OUTPOSTHR_INTEGRATION_MODE="demo"
+        )
+
+    def tearDown(self) -> None:
+        app.dependency_overrides.pop(resolve_outposthr_settings, None)
+
     def test_jobs_endpoint_returns_posted_jobs_without_candidates_payload(self) -> None:
         response = TestClient(app).get("/api/v1/outposthr/jobs")
 
