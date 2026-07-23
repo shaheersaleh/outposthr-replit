@@ -1,4 +1,4 @@
-services:
+﻿services:
   - type: web
     name: outposthr-api
     runtime: docker
@@ -12,13 +12,9 @@ services:
         value: bamboohr
       - key: FRONTEND_ORIGIN
         value: https://outposthr.local
-      - key: AUTH_SECURE_COOKIES
-        value: "true"
       - key: DATABASE_URL
         sync: false
       - key: OUTPOSTHR_INTEGRATION_SECRET
-        sync: false
-      - key: AUTH_TOKEN_SECRET
         sync: false
       - key: GEMINI_API_KEY
         sync: false
@@ -26,3 +22,4 @@ services:
         sync: false
       - key: XAI_API_KEY
         sync: false
+

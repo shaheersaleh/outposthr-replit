@@ -1,4 +1,4 @@
-# OutpostHR Deployment
+﻿# OutpostHR Deployment
 
 The browser extension should talk to a hosted API, not to a local machine.
 Supabase stores the database rows and encrypted BambooHR integrations. The Python
@@ -23,9 +23,7 @@ backend Docker image and give it a public HTTPS URL.
 DATABASE_URL=postgresql://...
 OUTPOSTHR_INTEGRATION_MODE=bamboohr
 OUTPOSTHR_INTEGRATION_SECRET=the_same_secret_used_to_encrypt_integrations
-AUTH_TOKEN_SECRET=a_different_random_secret_at_least_32_chars
 API_HOST=0.0.0.0
-AUTH_SECURE_COOKIES=true
 GEMINI_API_KEY=optional_if_you_want_ai_scoring
 GROQ_API_KEY=optional
 XAI_API_KEY=optional
@@ -78,3 +76,4 @@ FastAPI + BambooHR API calls + PDF rendering + AI scoring
 ```
 
 The extension only needs the hosted backend URL.
+

@@ -1,11 +1,12 @@
-import { existsSync, readFileSync } from "node:fs";
+﻿import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const frontendDir = join(repoRoot, "frontend");
-const npmCommand = process.platform === "win32" ? "npm.cmd" : "npm";
+const isWindows = process.platform === "win32";
+const npmCommand = "npm";
 
 function installedVersion(packageName) {
   const packagePath = join(frontendDir, "node_modules", packageName, "package.json");
@@ -34,7 +35,7 @@ if (missing.length) {
   );
   const result = spawnSync(npmCommand, ["install"], {
     cwd: frontendDir,
-    shell: false,
+    shell: isWindows,
     stdio: "inherit",
   });
   if (result.error) throw result.error;

@@ -17,6 +17,7 @@
     "check": "npm run lint"
   },
   "dependencies": {
+    "@outpost/frontend": "file:",
     "lucide-react": "^0.468.0",
     "next": "16.2.6",
     "pdfjs-dist": "6.1.200",

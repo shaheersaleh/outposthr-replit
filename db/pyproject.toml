@@ -1,11 +1,11 @@
-[build-system]
+﻿[build-system]
 requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "outpost-db"
 version = "0.1.0"
-description = "PostgreSQL migration utilities for Outpost"
+description = "PostgreSQL migration utilities for OutpostHR"
 requires-python = ">=3.10"
 dependencies = [
   "psycopg[binary]==3.3.4",
@@ -15,7 +15,6 @@ dependencies = [
 [project.scripts]
 outpost-db-migrate = "outpost_db.migrate:main"
 outpost-db-status = "outpost_db.status:main"
-outpost-db-seed = "outpost_db.seed:main"
 
 [tool.setuptools.packages.find]
 include = ["outpost_db*"]
