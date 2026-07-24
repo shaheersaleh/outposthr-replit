@@ -1,0 +1,11 @@
+run = "python -m pip install -e . && python -m app.run"
+entrypoint = "app/run.py"
+
+[env]
+API_HOST = "0.0.0.0"
+PORT = "4000"
+OUTPOSTHR_INTEGRATION_MODE = "demo"
+FRONTEND_ORIGIN = "https://your-frontend-domain"
+
+[nix]
+channel = "stable-24_05"

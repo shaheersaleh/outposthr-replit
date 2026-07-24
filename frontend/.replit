@@ -1,0 +1,8 @@
+run = "npm install && npm run dev"
+entrypoint = "app/page.jsx"
+
+[env]
+NEXT_PUBLIC_API_URL = "https://your-backend-domain"
+
+[nix]
+channel = "stable-24_05"
